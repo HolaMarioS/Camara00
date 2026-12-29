@@ -1,10 +1,20 @@
 # CamaraFull 1.0.0 — control local de tu cámara YI IoT (Android 7+)
 
+Repositorio: https://github.com/HolaMarioS/Camara00
+
 Aplicación Android nativa (Kotlin, **minSdk 24**, target 30) para controlar una cámara YI IoT tipo bombilla E27 **sin nube, sin cuenta y sin la app Yilio**. Habla directamente el protocolo local de la cámara: descubrimiento y transporte **PPPP** sobre UDP y protocolo de aplicación **TNP** (autenticación HMAC-SHA1, vídeo H.264/H.265, PTZ, luz, giro, seguimiento y telemetría). Expone además una **API HTTP local con API key** para que una futura app en la nube pueda consultar estado, obtener instantáneas y enviar órdenes.
 
 El APK entregado es `CamaraFull-1.0.0.apk` (firma v1 + v2, iconos PNG, instalable en Android 7.0 API 24 en adelante).
 
 > **Nota de compatibilidad:** el nombre visible de la app es **CamaraFull**, pero el `applicationId` interno se mantiene en `com.yilocal.control` para no romper actualizaciones ni datos guardados de versiones anteriores. `minSdk` sigue en 24 (Android 7) y `targetSdk` en 30.
+
+## Descarga
+
+- **Release oficial:** [CamaraFull 1.0.0](https://github.com/HolaMarioS/Camara00/releases/tag/v1.0.0)
+- **APK firmado para Android 7+ (descarga directa):** [CamaraFull-1.0.0.apk](https://github.com/HolaMarioS/Camara00/releases/download/v1.0.0/CamaraFull-1.0.0.apk)
+- **Última release:** https://github.com/HolaMarioS/Camara00/releases/latest
+
+No hace falta clonar el repositorio ni compilar nada: descarga el APK, ábrelo en el Huawei P10 (Android 7) y sigue la sección de instalación.
 
 ---
 

@@ -8,6 +8,14 @@ El APK entregado es `CamaraFull-1.0.0.apk` (firma v1 + v2, iconos PNG, instalabl
 
 > **Nota de compatibilidad:** el nombre visible de la app es **CamaraFull**, pero el `applicationId` interno se mantiene en `com.yilocal.control` para no romper actualizaciones ni datos guardados de versiones anteriores. `minSdk` sigue en 24 (Android 7) y `targetSdk` en 30.
 
+## Descarga
+
+- **Release oficial:** [CamaraFull 1.0.0](https://github.com/HolaMarioS/Camara00/releases/tag/v1.0.0)
+- **APK firmado para Android 7+ (descarga directa):** [CamaraFull-1.0.0.apk](https://github.com/HolaMarioS/Camara00/releases/download/v1.0.0/CamaraFull-1.0.0.apk)
+- **Última release:** https://github.com/HolaMarioS/Camara00/releases/latest
+
+No hace falta clonar el repositorio ni compilar nada: descarga el APK, ábrelo en el Huawei P10 (Android 7) y sigue la sección de instalación.
+
 ---
 
 ## 1. Qué hace la app y por qué resuelve los bloqueos anteriores
