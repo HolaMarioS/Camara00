@@ -3,6 +3,8 @@ package com.yilocal.control
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Network
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -12,20 +14,76 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 enum class ConnState { IDLE, PREPARING, CONNECTING, AUTHENTICATING, CONNECTED, STREAMING, ERROR }
+enum class StepStatus { OK, FAIL, WARN, SKIP, RUNNING }
+
+data class DiagStep(val id: String, val label: String, val status: StepStatus, val detail: String)
+
+data class EngineConfig(
+    val ip: String,
+    val ssid: String,
+    val apPass: String,
+    val labelPass: String,
+    val manualKey: String,
+    val userKey: String,
+    val deviceKey: String,
+    val ftpEnabled: Boolean,
+    val ftpHost: String,
+    val ftpPort: Int,
+    val ftpUser: String,
+    val ftpPass: String,
+    val ftpTryCommon: Boolean,
+    val ftpExtraPath: String,
+    val homeSsid: String,
+    val homePass: String,
+    val bindKey: String,
+    val deviceId: String,
+    val serial: String,
+    val mac: String,
+    val apiPort: Int,
+    val newApiKey: String,
+    val reconnect: Boolean,
+    val connectAp: Boolean,
+    val resolution: Int
+)
+
+data class ProvisionResult(
+    val ok: Boolean,
+    val message: String,
+    val usedTnp: Boolean = false,
+    val usedPort6000: Boolean = false
+)
+
+data class ScanResult(
+    val cameras: List<DiscoveredCamera>,
+    val note: String
+)
 
 object Engine : ApiHandler {
     private const val PREFS = "yilocal"
-    private const val MAX_LOGS = 400
+    private const val MAX_LOGS = 500
 
     lateinit var app: Context
     private lateinit var prefs: SharedPreferences
 
-    // ---- Configuración (valores por defecto = cámara del usuario) ----
+    // ---- Configuración ----
     @Volatile var cameraIp: String = "192.168.10.1"
     @Volatile var cameraSsid: String = "CAM_4SFH05250526"
     @Volatile var apPassword: String = "12345678"
+    @Volatile var labelPassword: String = "12345678"
+    @Volatile var manualP2pKey: String = ""
     @Volatile var userKey: String = ""
     @Volatile var deviceKey: String = ""
+    @Volatile var ftpEnabled: Boolean = true
+    @Volatile var ftpHost: String = ""
+    @Volatile var ftpPort: Int = 21
+    @Volatile var ftpUser: String = ""
+    @Volatile var ftpPass: String = ""
+    @Volatile var ftpTryCommon: Boolean = true
+    @Volatile var ftpExtraPath: String = ""
+    @Volatile var homeSsid: String = ""
+    @Volatile var homePassword: String = ""
+    @Volatile var bindKey: String = ""
+    @Volatile var returnHomeAfterProvision: Boolean = true
     @Volatile var camDeviceId: String = "A007N904DLWCTC250526"
     @Volatile var camSerial: String = "202506B"
     @Volatile var camMac: String = "38:77:07:89:12:4D"
@@ -57,15 +115,29 @@ object Engine : ApiHandler {
     @Volatile var recoveryP2pId: String = ""
     @Volatile var recoverySsid: String = ""
     @Volatile var recoveryWifiPassword: String = ""
+    @Volatile var recoveryBindKey: String = ""
+    @Volatile var recoveryDid: String = ""
+    @Volatile var previewDid: String = ""
+    @Volatile var previewTnpUid: String = ""
+    @Volatile var tnpVersionUsed: Int = 0
+    @Volatile var activeCameraId: String = ""
+    @Volatile var provisionStatus: String = ""
+    @Volatile var lastScanSummary: String = ""
     @Volatile var connectedAt: Long = 0
     @Volatile var wantConnected: Boolean = false
 
     private val logs = ArrayDeque<String>()
     private val logLock = Any()
+    private val stepsLock = Any()
+    private val steps = ArrayList<DiagStep>()
+    private val candidatesLock = Any()
+    private val candidateLog = ArrayList<String>()
     private val generation = AtomicInteger(0)
     private val connecting = AtomicBoolean(false)
+    private val provisioning = AtomicBoolean(false)
     private val schedulerStarted = AtomicBoolean(false)
-    private var transportRef: AtomicReference<PpppTransport?> = AtomicReference(null)
+    private val transportRef = AtomicReference<PpppTransport?>(null)
+    private var activeNetwork: Network? = null
     private var apiServer: LocalApiServer? = null
     @Volatile private var decoder: VideoDecoder? = null
     private val frameOrder = FrameOrder()
@@ -79,6 +151,8 @@ object Engine : ApiHandler {
     private var framesWindow = 0
     private var bytesWindow = 0L
     private val connectLock = Any()
+    @Volatile private var firstFrameAnnounced = false
+    @Volatile private var lastErrorAt: Long = 0
 
     fun init(context: Context) {
         if (::app.isInitialized) return
@@ -87,8 +161,21 @@ object Engine : ApiHandler {
         cameraIp = prefs.getString("camera_ip", cameraIp) ?: cameraIp
         cameraSsid = prefs.getString("camera_ssid", cameraSsid) ?: cameraSsid
         apPassword = prefs.getString("ap_password", apPassword) ?: apPassword
+        labelPassword = prefs.getString("label_password", labelPassword) ?: labelPassword
+        manualP2pKey = prefs.getString("manual_p2p_key", manualP2pKey) ?: manualP2pKey
         userKey = prefs.getString("user_key", userKey) ?: userKey
         deviceKey = prefs.getString("device_key", deviceKey) ?: deviceKey
+        ftpEnabled = prefs.getBoolean("ftp_enabled", ftpEnabled)
+        ftpHost = prefs.getString("ftp_host", ftpHost) ?: ftpHost
+        ftpPort = prefs.getInt("ftp_port", ftpPort)
+        ftpUser = prefs.getString("ftp_user", ftpUser) ?: ftpUser
+        ftpPass = prefs.getString("ftp_pass", ftpPass) ?: ftpPass
+        ftpTryCommon = prefs.getBoolean("ftp_try_common", ftpTryCommon)
+        ftpExtraPath = prefs.getString("ftp_extra_path", ftpExtraPath) ?: ftpExtraPath
+        homeSsid = prefs.getString("home_ssid", homeSsid) ?: homeSsid
+        homePassword = prefs.getString("home_password", homePassword) ?: homePassword
+        bindKey = prefs.getString("bind_key", bindKey) ?: bindKey
+        returnHomeAfterProvision = prefs.getBoolean("return_home", returnHomeAfterProvision)
         camDeviceId = prefs.getString("cam_device_id", camDeviceId) ?: camDeviceId
         camSerial = prefs.getString("cam_serial", camSerial) ?: camSerial
         camMac = prefs.getString("cam_mac", camMac) ?: camMac
@@ -96,6 +183,7 @@ object Engine : ApiHandler {
         apiKey = prefs.getString("api_key", "") ?: ""
         if (apiKey.length < 16) {
             apiKey = Tnp.hex(ByteArray(16).also { java.security.SecureRandom().nextBytes(it) })
+            prefs.edit().putString("api_key", apiKey).apply()
         }
         autoReconnect = prefs.getBoolean("auto_reconnect", autoReconnect)
         autoConnectAp = prefs.getBoolean("auto_connect_ap", autoConnectAp)
@@ -104,30 +192,52 @@ object Engine : ApiHandler {
         startScheduler()
     }
 
-    fun saveConfig(
-        ip: String, ssid: String, apPass: String, keyInput: String, keyDevice: String,
-        deviceId: String, serial: String, mac: String, port: Int, newApiKey: String,
-        reconnect: Boolean, connectAp: Boolean, resolution: Int
-    ) {
-        cameraIp = ip.trim().ifEmpty { "192.168.10.1" }
-        cameraSsid = ssid.trim()
-        apPassword = apPass
-        userKey = keyInput.trim()
-        deviceKey = keyDevice.trim()
-        camDeviceId = deviceId.trim()
-        camSerial = serial.trim()
-        camMac = mac.trim()
-        apiPortPref = port.coerceIn(1024, 65535)
-        if (newApiKey.isNotBlank() && newApiKey != apiKey) apiKey = newApiKey.trim()
-        autoReconnect = reconnect
-        autoConnectAp = connectAp
-        preferredResolution = resolution.coerceIn(0, 2)
+    fun saveConfig(c: EngineConfig) {
+        cameraIp = c.ip.trim().ifEmpty { "192.168.10.1" }
+        cameraSsid = c.ssid.trim()
+        apPassword = c.apPass
+        labelPassword = c.labelPass.ifEmpty { "12345678" }
+        manualP2pKey = c.manualKey.trim()
+        userKey = c.userKey.trim()
+        deviceKey = c.deviceKey.trim()
+        ftpEnabled = c.ftpEnabled
+        ftpHost = c.ftpHost.trim()
+        ftpPort = c.ftpPort.coerceIn(1, 65535)
+        ftpUser = c.ftpUser.trim()
+        ftpPass = c.ftpPass
+        ftpTryCommon = c.ftpTryCommon
+        ftpExtraPath = c.ftpExtraPath.trim()
+        homeSsid = c.homeSsid.trim()
+        homePassword = c.homePass
+        bindKey = c.bindKey.trim()
+        camDeviceId = c.deviceId.trim()
+        camSerial = c.serial.trim()
+        camMac = c.mac.trim()
+        apiPortPref = c.apiPort.coerceIn(1024, 65535)
+        if (c.newApiKey.isNotBlank() && c.newApiKey != apiKey) apiKey = c.newApiKey.trim()
+        autoReconnect = c.reconnect
+        autoConnectAp = c.connectAp
+        preferredResolution = c.resolution.coerceIn(0, 2)
+        if (homeSsid.isNotBlank()) returnHomeAfterProvision = true
         prefs.edit()
             .putString("camera_ip", cameraIp)
             .putString("camera_ssid", cameraSsid)
             .putString("ap_password", apPassword)
+            .putString("label_password", labelPassword)
+            .putString("manual_p2p_key", manualP2pKey)
             .putString("user_key", userKey)
             .putString("device_key", deviceKey)
+            .putBoolean("ftp_enabled", ftpEnabled)
+            .putString("ftp_host", ftpHost)
+            .putInt("ftp_port", ftpPort)
+            .putString("ftp_user", ftpUser)
+            .putString("ftp_pass", ftpPass)
+            .putBoolean("ftp_try_common", ftpTryCommon)
+            .putString("ftp_extra_path", ftpExtraPath)
+            .putString("home_ssid", homeSsid)
+            .putString("home_password", homePassword)
+            .putString("bind_key", bindKey)
+            .putBoolean("return_home", returnHomeAfterProvision)
             .putString("cam_device_id", camDeviceId)
             .putString("cam_serial", camSerial)
             .putString("cam_mac", camMac)
@@ -171,6 +281,35 @@ object Engine : ApiHandler {
         synchronized(logLock) { logs.clear() }
     }
 
+    // ------------------------- Diagnóstico por pasos -------------------------
+
+    private fun resetSteps() {
+        synchronized(stepsLock) { steps.clear() }
+        synchronized(candidatesLock) { candidateLog.clear() }
+    }
+
+    private fun setStep(id: String, label: String, status: StepStatus, detail: String) {
+        synchronized(stepsLock) {
+            val idx = steps.indexOfFirst { it.id == id }
+            val step = DiagStep(id, label, status, detail)
+            if (idx >= 0) steps[idx] = step else steps.add(step)
+        }
+        val prefix = when (status) {
+            StepStatus.OK -> "OK"
+            StepStatus.FAIL -> "FALLO"
+            StepStatus.WARN -> "AVISO"
+            StepStatus.SKIP -> "OMITIDO"
+            StepStatus.RUNNING -> "…"
+        }
+        log("[$prefix] $label: $detail")
+    }
+
+    fun diagSteps(): List<DiagStep> = synchronized(stepsLock) { steps.toList() }
+
+    private fun addCandidateResult(source: String, result: String) {
+        synchronized(candidatesLock) { candidateLog.add("$source → $result") }
+    }
+
     private fun setState(newState: ConnState, message: String) {
         state = newState
         stateMessage = message
@@ -195,7 +334,6 @@ object Engine : ApiHandler {
 
     private fun schedulerTick() {
         val now = System.currentTimeMillis()
-        // fps and kbps
         if (windowStart == 0L) windowStart = now
         val dt = now - windowStart
         if (dt >= 1000) {
@@ -210,7 +348,8 @@ object Engine : ApiHandler {
             if (lastVideoAt > 0 && now - lastVideoAt > 7000 && now - lastRetryVideoAt > 6000) {
                 lastRetryVideoAt = now
                 log("Sin vídeo durante 7 s; solicitando de nuevo el stream…")
-                Thread {
+                setStep("video", "Vídeo en directo", StepStatus.WARN, "Sin fotogramas 7 s; reintentando 0x2345")
+                Thread({
                     try {
                         useCount = (useCount % 127) + 1
                         currentResolution = preferredResolution
@@ -220,7 +359,7 @@ object Engine : ApiHandler {
                     } catch (e: Throwable) {
                         log("No se pudo reintentar el vídeo: ${e.message}")
                     }
-                }.start()
+                }, "YiVideoRetry").apply { isDaemon = true; start() }
             }
         }
         if (wantConnected && state == ConnState.ERROR && autoReconnect && !connecting.get()) {
@@ -228,7 +367,7 @@ object Engine : ApiHandler {
         }
     }
 
-    @Volatile private var lastErrorAt: Long = 0
+    // ------------------------- Conectar -------------------------
 
     fun startConnect() {
         synchronized(connectLock) {
@@ -237,24 +376,28 @@ object Engine : ApiHandler {
         }
         wantConnected = true
         val gen = generation.incrementAndGet()
-        Thread({ connectFlow(gen) }, "YiConnect").start()
+        Thread({ connectFlow(gen) }, "YiConnect").apply { isDaemon = true; start() }
     }
 
     fun disconnect() {
         wantConnected = false
         generation.incrementAndGet()
         closeTransport("Desconectado por el usuario")
+        WifiAssistant.bindProcessToNetwork(app, null)
+        WifiAssistant.releaseNetwork(app)
+        activeNetwork = null
         setState(ConnState.IDLE, "Desconectado")
         connectedAt = 0
-        WifiAssistant.releaseNetwork(app)
+        CameraStore.markActive(app, activeCameraId, false)
     }
 
     fun shutdown() {
         wantConnected = false
         generation.incrementAndGet()
         closeTransport("Apagando")
-        stopApi()
+        WifiAssistant.bindProcessToNetwork(app, null)
         WifiAssistant.releaseNetwork(app)
+        stopApi()
     }
 
     private fun closeTransport(reason: String) {
@@ -267,185 +410,359 @@ object Engine : ApiHandler {
         }
     }
 
+    private fun ftpConfig(): FtpConfig = FtpConfig(
+        enabled = ftpEnabled,
+        host = ftpHost,
+        port = ftpPort,
+        user = ftpUser,
+        pass = ftpPass,
+        tryCommon = ftpTryCommon,
+        extraPath = ftpExtraPath
+    )
+
+    private fun ensureNetwork(gen: Int, forProvision: Boolean): Network? {
+        vpnDetected = WifiAssistant.hasVpn(app)
+        if (vpnDetected) {
+            log("VPN activa detectada. Se enlaza el proceso y los sockets a la WiFi de la cámara para esquivarla.")
+        }
+        setStep("vpn", "VPN / ruta de red", if (vpnDetected) StepStatus.WARN else StepStatus.OK,
+            if (vpnDetected) "VPN activa; usando enlace directo a WiFi" else "Sin VPN")
+        val locOn = WifiAssistant.isLocationEnabled(app)
+        val perm = try {
+            app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+        setStep("location", "Permiso / Ubicación Android", if (perm) StepStatus.OK else StepStatus.WARN,
+            if (locOn) "Permiso=${if (perm) "sí" else "no"}; Ubicación del sistema activa"
+            else "Permiso=${if (perm) "sí" else "no"}; Ubicación del sistema DESACTIVADA (Android 7 puede ocultar WiFi)")
+
+        var network: Network? = null
+        if (autoConnectAp && cameraSsid.isNotBlank()) {
+            setState(if (forProvision) ConnState.PREPARING else ConnState.PREPARING, "Conectando a la WiFi de la cámara ($cameraSsid)…")
+            setStep("wifi", "WiFi de la cámara", StepStatus.RUNNING, "Conectando a $cameraSsid…")
+            network = WifiAssistant.connectToCameraAp(app, cameraSsid, apPassword, 30000, ::log)
+            if (network == null) {
+                setStep("wifi", "WiFi de la cámara", StepStatus.WARN, "No se obtuvo el AP $cameraSsid; se probará con la WiFi actual")
+            } else {
+                setStep("wifi", "WiFi de la cámara", StepStatus.OK, "Conectado a $cameraSsid · IP ${WifiAssistant.currentWifiIp(app) ?: "?"}")
+            }
+        }
+        if (network == null) network = WifiAssistant.findWifiNetwork(app)
+        if (network != null) {
+            activeNetwork = network
+            WifiAssistant.bindProcessToNetwork(app, network)
+            if (autoConnectAp && cameraSsid.isNotBlank() && WifiAssistant.currentSsid(app) != cameraSsid) {
+                setStep("wifi", "WiFi de la cámara", StepStatus.OK,
+                    "Usando WiFi actual ${WifiAssistant.currentSsid(app) ?: "?"} · IP ${WifiAssistant.currentWifiIp(app) ?: "?"}")
+            }
+        } else {
+            setStep("wifi", "WiFi de la cámara", StepStatus.WARN, "Sin red WiFi activa; se intentará por la interfaz local")
+        }
+        return network
+    }
+
     private fun connectFlow(gen: Int) {
         try {
             lastError = ""
+            resetSteps()
             setState(ConnState.PREPARING, "Preparando red local…")
             closeTransport("Reconectando")
-            vpnDetected = WifiAssistant.hasVpn(app)
-            if (vpnDetected) log("VPN activa detectada. Los sockets de la cámara se enlazan directamente a la WiFi/WiFi AP para no pasar por la VPN.")
-            if (!WifiAssistant.isLocationEnabled(app)) {
-                log("Ubicación del sistema desactivada: Android 7-9 puede ocultar redes WiFi y bloquear el escaneo. Si la conexión falla, activa Ubicación.")
-            }
-
-            var network: Network? = null
-            if (autoConnectAp && cameraSsid.isNotBlank()) {
-                setState(ConnState.PREPARING, "Conectando a la WiFi de la cámara ($cameraSsid)…")
-                network = WifiAssistant.connectToCameraAp(app, cameraSsid, apPassword, 30000, ::log)
-                if (network == null) {
-                    log("No se obtuvo la red WiFi del AP; se intentará con la red WiFi actual.")
-                }
-            }
-            if (network == null) network = WifiAssistant.findWifiNetwork(app)
-            if (network == null) {
-                log("Aviso: no hay ninguna red WiFi activa; se intentará igualmente por la interfaz local.")
-            } else {
-                val ip = WifiAssistant.currentWifiIp(app)
-                if (ip != null) log("Red WiFi actual: $ip")
-            }
+            val network = ensureNetwork(gen, forProvision = false)
             if (gen != generation.get()) return@connectFlow
-
-            setState(ConnState.CONNECTING, "Buscando la cámara por PPPP (UDP 32108)…")
-            val recoveryRef = AtomicReference<RecoveryResult?>(null)
-            val ftpThread = Thread({
-                try {
-                    recoveryRef.set(KeyRecovery.recover(cameraIp, network, ::log))
-                } catch (e: Throwable) {
-                    log("Recuperación FTP: ${e.message}")
-                }
-            }, "YiFtpKey").also { it.start() }
-
-            val discovered = PpppDiscovery.find(cameraIp, network, 6500, ::log)
-            try {
-                ftpThread.join(9000)
-            } catch (_: InterruptedException) {
-            }
-            val recovery = recoveryRef.get()
-            if (recovery != null) {
-                ftpKeyFound = recovery.keys.isNotEmpty()
-                recoveryP2pId = recovery.p2pid ?: ""
-                recoverySsid = recovery.ssid ?: ""
-                recoveryWifiPassword = recovery.wifiPassword ?: ""
-                if (recovery.p2pid != null) log("p2pid de la cámara: ${recovery.p2pid}")
-            }
-            if (gen != generation.get()) {
-                try { discovered?.socket?.close() } catch (_: Throwable) {}
-                return@connectFlow
-            }
-            if (discovered == null) {
-                failConnect("No se encontró la cámara en la red. Comprueba que estás conectado a su WiFi (${cameraSsid.ifBlank { "AP de la cámara" }}) y que la cámara está encendida.")
-                return@connectFlow
-            }
-            uidHex = discovered.uidHex
-            uidText = discovered.uidText
-            cameraIpFound = discovered.ip
-            cameraPortFound = discovered.port
-            log("Cámara encontrada: ${discovered.ip}:${discovered.port} · UID ${Tnp.printable(discovered.uid)}")
-
-            setState(ConnState.CONNECTING, "Estableciendo sesión P2P local…")
-            val transport = PpppTransport(discovered.socket, discovered.uid, discovered.ip, discovered.port, ::log)
-            transport.onVideo = { frame -> onVideoFrame(frame) }
-            transport.onClosed = { reason ->
-                if (transportRef.get() === transport) {
-                    transportRef.set(null)
-                    lastError = reason
-                    lastErrorAt = System.currentTimeMillis()
-                    setState(ConnState.ERROR, reason)
-                }
-            }
-            transportRef.set(transport)
-            val initialKey = firstKeyCandidate(recovery)
-            if (!transport.open(initialKey, 5000)) {
-                transport.close("Sin P2P_RDY", notify = false)
-                transportRef.compareAndSet(transport, null)
-                failConnect("La cámara no abrió la sesión PPPP (sin P2P_RDY).")
+            val session = openSession(gen, network, updateState = true) ?: run {
+                failConnect(lastError.ifBlank { "No se pudo abrir la sesión con la cámara." })
                 return@connectFlow
             }
             if (gen != generation.get()) {
-                transport.close("Cancelado", notify = false)
+                session.transport.close("Cancelado", notify = false)
                 return@connectFlow
             }
-
-            setState(ConnState.AUTHENTICATING, "Autenticando con la cámara…")
-            val candidates = buildKeyCandidates(recovery, initialKey)
-            if (candidates.isEmpty()) candidates.add("")
-            var workingKey: String? = null
-            var lastAuthError: String = "Clave rechazada"
-            for (candidate in candidates) {
-                if (gen != generation.get()) return@connectFlow
-                transport.setKey(candidate)
-                try {
-                    val reply = transport.execute(Tnp.CMD_FIRMWARE_REQ, ByteArray(0), Tnp.CMD_FIRMWARE_RESP, 4500)
-                    val fw = reply?.data?.let { String(it, Charsets.US_ASCII).trim { c -> c == '\u0000' || c.isWhitespace() } } ?: ""
-                    workingKey = candidate
-                    firmware = fw
-                    log("Autenticación correcta. Firmware: ${fw.ifEmpty { "(sin cadena)" }} (clave de ${candidate.length} caracteres)")
-                    break
-                } catch (e: AuthenticationException) {
-                    lastAuthError = e.message ?: "Clave rechazada (${e.result})"
-                    log("Clave candidata rechazada (resultado ${e.result}); probando la siguiente…")
-                } catch (e: CameraTimeoutException) {
-                    lastAuthError = e.message ?: "Tiempo agotado"
-                    log("Sin respuesta de autenticación con una clave candidata; probando la siguiente…")
-                } catch (e: Throwable) {
-                    lastAuthError = e.message ?: e.javaClass.simpleName
-                    log("Error durante autenticación: $lastAuthError")
-                }
-            }
-            if (workingKey == null) {
-                transport.close("Autenticación fallida", notify = false)
-                transportRef.compareAndSet(transport, null)
-                failConnect("No se pudo autenticar: $lastAuthError. La cámara usa una clave local de 15 caracteres; la app intenta recuperarla por FTP y usar la contraseña de etiqueta. Si falla, conecta primero la app oficial una vez o escribe la clave de 15 caracteres en Ajustes.")
-                return@connectFlow
-            }
-            deviceKey = workingKey
-            prefs.edit().putString("device_key", workingKey).apply()
+            val transport = session.transport
 
             // Device info
             try {
                 val infoReply = transport.execute(Tnp.CMD_DEVICE_INFO_REQ, ByteArray(4), Tnp.CMD_DEVICE_INFO_RESP, 4000)
                 if (infoReply != null) {
                     cameraInfo = Tnp.parseDeviceInfo(infoReply.data, firmware)
-                    cameraInfo?.let { ci ->
-                        log("Dispositivo: HW=${ci.hardwareVersion} IF=${ci.interfaceVersion} SD=${ci.sdFreeMb}/${ci.sdTotalMb} MB UTC=${ci.isUtc} giro=${ci.flipped} modoNoche=${ci.dayNightMode}")
-                    }
+                    val ci = cameraInfo
+                    setStep("devinfo", "Información del dispositivo", StepStatus.OK,
+                        "HW=${ci?.hardwareVersion ?: "?"} IF=${ci?.interfaceVersion ?: "?"} SD=${ci?.sdFreeMb ?: 0}/${ci?.sdTotalMb ?: 0} MB")
+                } else {
+                    setStep("devinfo", "Información del dispositivo", StepStatus.WARN, "Respuesta vacía")
                 }
             } catch (e: Throwable) {
-                log("No se pudo leer la información del dispositivo: ${e.message}")
+                setStep("devinfo", "Información del dispositivo", StepStatus.WARN, e.message ?: "Error")
             }
 
             setState(ConnState.CONNECTED, "Conectado. Solicitando vídeo…")
             currentResolution = preferredResolution
             useCount = 1
+            firstFrameAnnounced = false
             frameOrder.reset()
             decoder?.resetStream()
             synchronized(ringLock) { ring.clear() }
             lastVideoAt = 0
+            setStep("video", "Vídeo en directo", StepStatus.RUNNING, "Solicitando stream 0x2345 (${resolutionName(currentResolution)})…")
             try {
                 transport.execute(Tnp.CMD_START_VIDEO, Tnp.startVideoPayload(useCount, currentResolution), null, 1500)
                 log("Stream de vídeo solicitado (resolución ${resolutionName(currentResolution)}).")
             } catch (e: Throwable) {
-                log("No se pudo solicitar el vídeo: ${e.message}")
+                setStep("video", "Vídeo en directo", StepStatus.WARN, "No se pudo solicitar: ${e.message}")
             }
             startApiIfNeeded()
             connectedAt = System.currentTimeMillis()
         } catch (e: Throwable) {
-            lastError = e.message ?: e.javaClass.simpleName
-            failConnect("Error inesperado: $lastError")
+            failConnect("Error inesperado: ${e.message ?: e.javaClass.simpleName}")
         } finally {
             connecting.set(false)
         }
     }
 
-    private fun firstKeyCandidate(recovery: RecoveryResult?): String {
-        recovery?.keys?.firstOrNull()?.let { return it }
-        if (deviceKey.isNotBlank()) return deviceKey
-        if (userKey.isNotBlank()) return userKey
-        if (apPassword.isNotBlank()) return apPassword
-        return "12345678"
-    }
+    private data class KeyCandidate(val value: String, val source: String)
+    internal data class LocalSession(
+        val transport: PpppTransport,
+        val discovered: DiscoveredSession,
+        val key: String,
+        val recovery: RecoveryResult?,
+        val preview: ApPreview?,
+        val network: Network?
+    )
 
-    private fun buildKeyCandidates(recovery: RecoveryResult?, initial: String): LinkedHashSet<String> {
-        val list = LinkedHashSet<String>()
-        recovery?.keys?.forEach { list.add(it) }
-        if (deviceKey.isNotBlank()) list.add(deviceKey)
-        if (userKey.isNotBlank()) list.add(userKey)
-        if (apPassword.isNotBlank()) list.add(apPassword)
-        if (initial.isNotBlank()) list.add(initial)
-        list.add("12345678")
-        list.remove("")
+    private fun buildKeyCandidates(uidHex: String, recovery: RecoveryResult?): MutableList<KeyCandidate> {
+        val list = ArrayList<KeyCandidate>()
+        fun add(value: String?, source: String) {
+            val v = value?.trim() ?: return
+            if (v.isEmpty()) return
+            if (list.any { it.value == v }) return
+            list.add(KeyCandidate(v, source))
+        }
+        add(manualP2pKey, "clave P2P manual")
+        recovery?.keys?.forEachIndexed { i, k -> add(k, "FTP $i") }
+        CameraStore.load(app).firstOrNull { it.uidHex == uidHex }?.p2pKey?.let { add(it, "guardada por UID") }
+        add(deviceKey, "device key guardada")
+        add(userKey, "user key")
+        add(labelPassword, "contraseña etiqueta")
+        add(apPassword, "contraseña AP")
+        add("12345678", "12345678")
+        recovery?.devKey?.let { add(it, "FTP dev_key") }
         return list
     }
+
+    private fun describeCandidate(c: KeyCandidate): String {
+        val masked = if (c.value.length <= 3) "***" else "${c.value.take(2)}…${c.value.takeLast(1)} (${c.value.length})"
+        return "${c.source} [$masked]"
+    }
+
+    /**
+     * Discovers the camera, obtains candidate keys (FTP + manual + stored + label), opens PPPP
+     * and authenticates TNP. Reuses one PPPP session across candidates and re-opens a fresh
+     * session once if the camera asks for a new session nonce (result 4).
+     */
+    private fun openSession(gen: Int, network: Network?, updateState: Boolean): LocalSession? {
+        var sessionAttempt = 0
+        var lastAuthError = "Clave rechazada"
+        while (sessionAttempt < 2) {
+            sessionAttempt++
+            setStep("discover", "Descubrimiento PPPP UDP 32108", StepStatus.RUNNING, "Enviando LanSearch…")
+            if (updateState) setState(ConnState.CONNECTING, "Buscando la cámara por PPPP (UDP 32108)…")
+            val recoveryRef = AtomicReference<RecoveryResult?>(null)
+            val previewRef = AtomicReference<ApPreview?>(null)
+            val ftpThread = Thread({
+                try {
+                    recoveryRef.set(KeyRecovery.recover(cameraIp, network, ftpConfig(), ::log))
+                } catch (e: Throwable) {
+                    log("Recuperación FTP: ${e.message}")
+                }
+            }, "YiFtpKey").apply { isDaemon = true; start() }
+            val previewThread = Thread({
+                try {
+                    previewRef.set(Port6000.preview(cameraIp, network))
+                } catch (_: Throwable) {
+                }
+            }, "YiPreview").apply { isDaemon = true; start() }
+
+            var discovered = PpppDiscovery.find(cameraIp, network, 6500, ::log)
+            if (discovered == null) {
+                log("Reintentando descubrimiento con la ruta por proceso (socket sin enlazar)…")
+                discovered = PpppDiscovery.find(cameraIp, null, 6500, ::log)
+            }
+            try {
+                ftpThread.join(5000)
+            } catch (_: InterruptedException) {
+            }
+            try {
+                previewThread.join(3000)
+            } catch (_: InterruptedException) {
+            }
+            val recovery = recoveryRef.get()
+            val preview = previewRef.get()
+            if (recovery != null) {
+                ftpKeyFound = recovery.keys.isNotEmpty()
+                recoveryP2pId = recovery.p2pid ?: ""
+                recoverySsid = recovery.ssid ?: ""
+                recoveryWifiPassword = recovery.wifiPassword ?: ""
+                recoveryBindKey = recovery.bindKey ?: ""
+                recoveryDid = recovery.did ?: ""
+                setStep("ftp", "Recuperación de clave por FTP", if (recovery.keys.isNotEmpty()) StepStatus.OK else StepStatus.WARN,
+                    recovery.detail + if (recovery.keys.isNotEmpty()) " · ${recovery.keys.size} clave(s)" else " · sin lastP2pPwd")
+            } else {
+                ftpKeyFound = false
+                setStep("ftp", "Recuperación de clave por FTP", StepStatus.WARN,
+                    "Puerto ${ftpPort} no accesible o credenciales rechazadas")
+            }
+            if (preview != null) {
+                previewDid = preview.did ?: ""
+                previewTnpUid = preview.tnpUid ?: ""
+                setStep("preview", "Servicio local TCP 6000", StepStatus.OK,
+                    "did=${preview.did ?: "?"} tnp_uid=${preview.tnpUid ?: "?"} state=${preview.state ?: "?"}")
+            } else {
+                previewDid = ""
+                previewTnpUid = ""
+                setStep("preview", "Servicio local TCP 6000", StepStatus.SKIP, "No responde ap_preview (normal si no está en modo AP)")
+            }
+            if (gen != generation.get()) {
+                try {
+                    discovered?.socket?.close()
+                } catch (_: Throwable) {
+                }
+                return null
+            }
+            if (discovered == null) {
+                lastError = "No se encontró la cámara en la red. Comprueba que el móvil está en la WiFi ${cameraSsid.ifBlank { "de la cámara" }} (o en la misma red) y que la cámara está encendida."
+                setStep("discover", "Descubrimiento PPPP UDP 32108", StepStatus.FAIL, "Sin respuesta LanSearch/PunchPkt")
+                return null
+            }
+            uidHex = discovered.uidHex
+            uidText = discovered.uidText
+            cameraIpFound = discovered.ip
+            cameraPortFound = discovered.port
+            setStep("discover", "Descubrimiento PPPP UDP 32108", StepStatus.OK,
+                "${discovered.ip}:${discovered.port} · UID ${discovered.uidText} · ${discovered.uidHex}")
+
+            val transport = PpppTransport(
+                discovered.socket, discovered.uid, discovered.ip, discovered.port, ::log,
+                discovered.rawPayload, discovered.rawPacket
+            )
+            val currentSsid = WifiAssistant.currentSsid(app) ?: ""
+            val apMode = currentSsid.equals(cameraSsid, ignoreCase = true) || currentSsid.startsWith("CAM_", ignoreCase = true)
+            transport.decryptMedia = !apMode
+            log("Modo de red: ${if (apMode) "AP de cámara (vídeo sin cifrar)" else "WiFi normal (vídeo cifrado si clave de 15)"} · SSID=$currentSsid")
+            val candidates = buildKeyCandidates(discovered.uidHex, recovery)
+            if (candidates.isEmpty()) candidates.add(KeyCandidate("", "sin clave"))
+            setStep("p2p", "Sesión PPPP (Punch → P2P_RDY)", StepStatus.RUNNING, "Abriendo sesión con ${discovered.ip}:${discovered.port}…")
+            if (!transport.open(candidates[0].value, 6000)) {
+                transport.close("Sin P2P_RDY", notify = false)
+                lastError = "La cámara no abrió la sesión PPPP (sin P2P_RDY). Reinicia la cámara o cierra la app oficial."
+                setStep("p2p", "Sesión PPPP (Punch → P2P_RDY)", StepStatus.FAIL, "Sin respuesta P2P_RDY")
+                return null
+            }
+            setStep("p2p", "Sesión PPPP (Punch → P2P_RDY)", StepStatus.OK,
+                "Sesión abierta con ${discovered.ip}:${discovered.port} (${discovered.rawPayload.size} bytes punch)")
+            if (updateState) setState(ConnState.AUTHENTICATING, "Autenticando con la cámara…")
+            setStep("auth", "Autenticación TNP", StepStatus.RUNNING, "Probando ${candidates.size} clave(s)…")
+
+            var working: KeyCandidate? = null
+            var needFreshSession = false
+            for (cand in candidates) {
+                if (gen != generation.get()) {
+                    transport.close("Cancelado", notify = false)
+                    return null
+                }
+                transport.setKey(cand.value)
+                try {
+                    val reply = transport.execute(Tnp.CMD_FIRMWARE_REQ, ByteArray(0), Tnp.CMD_FIRMWARE_RESP, 4500)
+                    val fw = reply?.data?.let { String(it, Charsets.US_ASCII).trim { c -> c == '\u0000' || c.isWhitespace() } } ?: ""
+                    working = cand
+                    firmware = fw
+                    tnpVersionUsed = transport.tnpVersion
+                    addCandidateResult(describeCandidate(cand), "OK · firmware $fw · TNP v${transport.tnpVersion}")
+                    log("Autenticación correcta con ${describeCandidate(cand)}. Firmware: ${fw.ifEmpty { "(vacío)" }} · TNP v${transport.tnpVersion}")
+                    break
+                } catch (e: AuthenticationException) {
+                    lastAuthError = e.message ?: "Clave rechazada (${e.result})"
+                    addCandidateResult(describeCandidate(cand), "rechazada ${e.result}")
+                    log("Clave ${describeCandidate(cand)} rechazada: $lastAuthError")
+                    if (e.result == 4) {
+                        needFreshSession = true
+                        break
+                    }
+                } catch (e: CameraTimeoutException) {
+                    lastAuthError = e.message ?: "Tiempo agotado"
+                    addCandidateResult(describeCandidate(cand), "timeout")
+                    log("Sin respuesta de autenticación con ${describeCandidate(cand)}; siguiente…")
+                } catch (e: UnsupportedCommandException) {
+                    lastAuthError = "La cámara no soporta el comando de firmware 0x1300"
+                    addCandidateResult(describeCandidate(cand), "comando no soportado")
+                    log(lastAuthError)
+                    break
+                } catch (e: Throwable) {
+                    lastAuthError = e.message ?: e.javaClass.simpleName
+                    addCandidateResult(describeCandidate(cand), "error")
+                    log("Error durante autenticación: $lastAuthError")
+                }
+            }
+            if (working == null) {
+                transport.close("Autenticación fallida", notify = false)
+                if (needFreshSession && sessionAttempt < 2) {
+                    log("La cámara pidió una sesión PPPP nueva (nonce); reintentando descubrimiento y autenticación…")
+                    continue
+                }
+                lastError = "No se pudo autenticar: $lastAuthError. Revisa la clave P2P manual, la clave recuperada por FTP o la contraseña de etiqueta."
+                setStep("auth", "Autenticación TNP", StepStatus.FAIL,
+                    "$lastAuthError · ${candidateLogSnapshot().joinToString("; ")}")
+                return null
+            }
+            deviceKey = working.value
+            prefs.edit().putString("device_key", working.value).apply()
+            setStep("auth", "Autenticación TNP", StepStatus.OK,
+                "Clave ${working.source} aceptada (${working.value.length} caracteres) · firmware ${firmware.ifEmpty { "?" }} · TNP v${transport.tnpVersion}")
+
+            val now = System.currentTimeMillis()
+            val existing = CameraStore.load(app).firstOrNull { it.uidHex == discovered.uidHex }
+            val previewDidValue = preview?.did?.takeIf { it.isNotBlank() }
+            val name = existing?.name?.takeIf { it.isNotBlank() }
+                ?: previewDidValue?.takeIf { it.isNotBlank() }
+                ?: ("Cámara " + discovered.uidText.trim().takeLast(6).ifBlank { discovered.uidHex.takeLast(6) })
+            val cam = LinkedCamera(
+                id = existing?.id ?: discovered.uidHex,
+                name = name,
+                did = previewDidValue ?: recovery?.did ?: existing?.did ?: "",
+                uidText = discovered.uidText,
+                uidHex = discovered.uidHex,
+                cameraSsid = existing?.cameraSsid?.ifBlank { cameraSsid } ?: cameraSsid,
+                ip = discovered.ip,
+                port = discovered.port,
+                p2pKey = working.value,
+                homeSsid = existing?.homeSsid ?: "",
+                lastSeen = now,
+                status = if (updateState) "Conectada" else "Autenticada",
+                active = updateState
+            )
+            CameraStore.upsert(app, cam)
+            if (updateState) {
+                activeCameraId = cam.id
+                CameraStore.markActive(app, cam.id, true)
+                transportRef.set(transport)
+                transport.onVideo = { frame -> if (transportRef.get() === transport) onVideoFrame(frame) }
+                transport.onClosed = { reason ->
+                    if (transportRef.get() === transport) {
+                        transportRef.set(null)
+                        lastError = reason
+                        lastErrorAt = System.currentTimeMillis()
+                        setStep("p2p", "Sesión PPPP (Punch → P2P_RDY)", StepStatus.FAIL, reason)
+                        setState(ConnState.ERROR, reason)
+                    }
+                }
+            }
+            return LocalSession(transport, discovered, working.value, recovery, preview, network)
+        }
+        return null
+    }
+
+    private fun candidateLogSnapshot(): List<String> = synchronized(candidatesLock) { candidateLog.toList() }
+
+    fun candidateLines(): List<String> = candidateLogSnapshot()
 
     private fun failConnect(message: String) {
         lastError = message
@@ -456,9 +773,13 @@ object Engine : ApiHandler {
     private fun onVideoFrame(frame: VideoFrame) {
         val now = System.currentTimeMillis()
         lastVideoAt = now
-        if (state != ConnState.STREAMING) {
+        if (!firstFrameAnnounced || state != ConnState.STREAMING) {
+            firstFrameAnnounced = true
             state = ConnState.STREAMING
             stateMessage = "Vídeo en directo"
+            connectedAt = if (connectedAt == 0L) now else connectedAt
+            setStep("video", "Vídeo en directo", StepStatus.OK,
+                "${frame.width}x${frame.height} ${if (frame.isH265) "H.265" else "H.264"} · canal ${frame.channel} · keyframe=${frame.keyframe}")
             log("[STREAMING] Primer fotograma recibido ${frame.width}x${frame.height} ${if (frame.isH265) "H.265" else "H.264"}")
         }
         videoWidth = frame.width
@@ -477,7 +798,7 @@ object Engine : ApiHandler {
                     while (ring.size > 80) {
                         if (ring.size > 1) {
                             val it = ring.iterator()
-                            it.next() // preserve the keyframe when possible
+                            it.next()
                             it.next()
                             it.remove()
                         } else {
@@ -492,6 +813,261 @@ object Engine : ApiHandler {
 
     private fun resolutionName(res: Int): String = when (res) {
         0 -> "auto"; 1 -> "HD"; 2 -> "SD"; else -> res.toString()
+    }
+
+    // ------------------------- Puente WiFi multi-cámara -------------------------
+
+    fun provisionCurrentCamera(homeSsidIn: String, homePassIn: String, bindKeyIn: String, returnHome: Boolean): ProvisionResult {
+        if (!provisioning.compareAndSet(false, true)) {
+            return ProvisionResult(false, "Ya hay una vinculación en curso.")
+        }
+        try {
+            homeSsid = homeSsidIn.trim()
+            homePassword = homePassIn
+            bindKey = bindKeyIn.trim()
+            returnHomeAfterProvision = returnHome
+            if (homeSsid.isEmpty()) return ProvisionResult(false, "Escribe primero el SSID del WiFi de casa.")
+            prefs.edit()
+                .putString("home_ssid", homeSsid)
+                .putString("home_password", homePassword)
+                .putString("bind_key", bindKey)
+                .putBoolean("return_home", returnHome)
+                .apply()
+            wantConnected = false
+            closeTransport("Preparando puente WiFi")
+            WifiAssistant.bindProcessToNetwork(app, null)
+            WifiAssistant.releaseNetwork(app)
+            activeNetwork = null
+            val gen = generation.incrementAndGet()
+            resetSteps()
+            setState(ConnState.PREPARING, "Puente WiFi: conectando al AP de la cámara…")
+            provisionStatus = "Conectando al AP $cameraSsid…"
+            val net = ensureNetwork(gen, forProvision = true)
+            if (net == null) {
+                provisionStatus = "No se pudo conectar al AP de la cámara"
+                return ProvisionResult(false, "No se pudo conectar al AP $cameraSsid. Comprueba la contraseña del AP.")
+            }
+            WifiAssistant.bindProcessToNetwork(app, net)
+            log("=== Puente WiFi: autenticando cámara en su AP ===")
+            val session = openSession(gen, net, updateState = false)
+            if (session == null) {
+                provisionStatus = "No se pudo autenticar la cámara"
+                return ProvisionResult(false, "No se pudo autenticar la cámara: ${lastError}")
+            }
+            val tr = session.transport
+            val effectiveBind = bindKey.ifBlank { session.recovery?.bindKey ?: recoveryBindKey }
+            var usedTnp = false
+            var used6000 = false
+            var lastProvisionError = ""
+
+            // 1) Authenticated TNP command 0x1400 (text ssid\npassword\nbindkey; second variant with leading 0x01)
+            val textPayload = "$homeSsid\n$homePassword\n$effectiveBind".toByteArray(Charsets.UTF_8)
+            val variants = listOf(
+                "texto ssid/pass/bind" to textPayload,
+                "binario 0x01 + texto" to (byteArrayOf(1) + textPayload)
+            )
+            for ((name, payload) in variants) {
+                try {
+                    setStep("bridge", "Enviar WiFi de casa por TNP 0x1400", StepStatus.RUNNING, "Variante $name…")
+                    log("Enviando WiFi de casa a la cámara por TNP 0x1400 ($name)…")
+                    val reply = tr.execute(Tnp.CMD_SET_WIFI_INFO_REQ, payload, PpppTransport.ANY_RESPONSE, 5000)
+                    log("Respuesta TNP WiFi: cmd=${reply?.command?.let { "0x%04x".format(it) } ?: "?"} result=${reply?.result ?: -1}")
+                    usedTnp = true
+                    setStep("bridge", "Enviar WiFi de casa por TNP 0x1400", StepStatus.OK,
+                        "Aceptado por la cámara (respuesta ${reply?.command?.let { "0x%04x".format(it) } ?: "?"})")
+                    break
+                } catch (e: Throwable) {
+                    lastProvisionError = e.message ?: e.javaClass.simpleName
+                    log("TNP 0x1400 ($name) no confirmó: $lastProvisionError")
+                }
+            }
+
+            // 2) Fallback: TCP 6000 ap_bind (used by YI IoT AP mode)
+            if (!usedTnp) {
+                setStep("bridge", "Enviar WiFi de casa por TCP 6000 (ap_bind)", StepStatus.RUNNING, "Probando servicio AP…")
+                val resp = Port6000.bindWifi(cameraIp, homeSsid, homePassword, effectiveBind, net)
+                if (resp != null) {
+                    log("Respuesta ap_bind TCP 6000: ${resp.take(400)}")
+                    used6000 = resp.contains("OK", ignoreCase = true) || resp.contains("success", ignoreCase = true) || resp.contains("\"state\":\"OK\"", ignoreCase = true)
+                }
+                if (used6000) {
+                    setStep("bridge", "Enviar WiFi de casa por TCP 6000 (ap_bind)", StepStatus.OK, "Respuesta OK")
+                } else {
+                    setStep("bridge", "Enviar WiFi de casa por TCP 6000 (ap_bind)", StepStatus.WARN,
+                        if (resp == null) "TCP 6000 no responde" else "Respuesta sin OK: ${resp.take(120)}")
+                }
+            } else {
+                setStep("bridge", "Enviar WiFi de casa por TCP 6000 (ap_bind)", StepStatus.SKIP, "Ya aceptado por TNP 0x1400")
+            }
+
+            try {
+                tr.close("Puente WiFi", notify = false)
+            } catch (_: Throwable) {
+            }
+            if (!usedTnp && !used6000) {
+                provisionStatus = "La cámara no aceptó la configuración WiFi"
+                setStep("bridge", "Configuración WiFi de casa", StepStatus.FAIL,
+                    lastProvisionError.ifBlank { "Prueba a introducir el bind key de la app oficial o usa el AP de la cámara" })
+                setState(ConnState.IDLE, "Puente WiFi falló")
+                return ProvisionResult(false, "La cámara no aceptó la configuración WiFi. $lastProvisionError")
+            }
+
+            val existing = CameraStore.load(app).firstOrNull { it.uidHex == session.discovered.uidHex }
+            val now = System.currentTimeMillis()
+            val cam = LinkedCamera(
+                id = existing?.id ?: session.discovered.uidHex,
+                name = existing?.name?.takeIf { it.isNotBlank() }
+                    ?: session.preview?.did?.takeIf { it.isNotBlank() }
+                    ?: ("Cámara " + session.discovered.uidText.trim().takeLast(6)),
+                did = session.preview?.did ?: session.recovery?.did ?: existing?.did ?: "",
+                uidText = session.discovered.uidText,
+                uidHex = session.discovered.uidHex,
+                cameraSsid = cameraSsid,
+                ip = session.discovered.ip,
+                port = session.discovered.port,
+                p2pKey = session.key,
+                homeSsid = homeSsid,
+                lastSeen = now,
+                status = "Vinculada a $homeSsid",
+                active = false
+            )
+            CameraStore.upsert(app, cam)
+            setStep("bridge", "Configuración WiFi de casa", StepStatus.OK,
+                "${cam.name} → $homeSsid (TNP=${usedTnp}, TCP6000=${used6000})")
+            provisionStatus = "Vinculada «${cam.name}» a $homeSsid. " +
+                if (usedTnp) "Aceptado por TNP 0x1400." else "Aceptado por TCP 6000."
+
+            if (returnHome) {
+                provisionStatus += " Volviendo al WiFi de casa…"
+                WifiAssistant.releaseNetwork(app)
+                WifiAssistant.bindProcessToNetwork(app, null)
+                Thread.sleep(2500)
+                var homeNet: Network? = null
+                if (WifiAssistant.currentSsid(app) == homeSsid) {
+                    homeNet = WifiAssistant.findWifiNetwork(app)
+                }
+                if (homeNet == null) {
+                    log("Conectando el móvil al WiFi de casa ($homeSsid)…")
+                    homeNet = WifiAssistant.connectToCameraAp(app, homeSsid, homePassword, 30000, ::log)
+                }
+                if (homeNet != null) {
+                    activeNetwork = homeNet
+                    WifiAssistant.bindProcessToNetwork(app, homeNet)
+                    log("Móvil en WiFi de casa. Esperando a que la cámara aparezca…")
+                    Thread.sleep(4000)
+                    val scan = scanLinkedCameras()
+                    val found = scan.cameras.any { it.uidHex == session.discovered.uidHex }
+                    provisionStatus += if (found) " Cámara detectada en tu WiFi." else " Cámara vinculada; aún no responde en tu WiFi (puede tardar unos segundos)."
+                } else {
+                    provisionStatus += " No se pudo volver automáticamente al WiFi de casa."
+                }
+            }
+            setState(ConnState.IDLE, "Cámara vinculada a $homeSsid. Pulsa Conectar o elige la cámara en la lista.")
+            return ProvisionResult(true, provisionStatus, usedTnp, used6000)
+        } catch (e: Throwable) {
+            provisionStatus = "Error en el puente: ${e.message}"
+            setState(ConnState.IDLE, provisionStatus)
+            return ProvisionResult(false, provisionStatus)
+        } finally {
+            provisioning.set(false)
+        }
+    }
+
+    fun scanLinkedCameras(): ScanResult {
+        val network = WifiAssistant.findWifiNetwork(app)
+        if (network != null) {
+            activeNetwork = network
+            WifiAssistant.bindProcessToNetwork(app, network)
+        }
+        setStep("scan", "Escaneo de cámaras en la WiFi actual", StepStatus.RUNNING, "UDP 32108…")
+        var found = PpppDiscovery.findAll(null, network, 7000, ::log)
+        if (found.isEmpty() && network != null) {
+            log("Reintentando escaneo con la ruta por proceso…")
+            found = PpppDiscovery.findAll(null, null, 6000, ::log)
+        }
+        val current = WifiAssistant.currentSsid(app) ?: ""
+        val now = System.currentTimeMillis()
+        val existingList = CameraStore.load(app)
+        for (d in found) {
+            val existing = existingList.firstOrNull { it.uidHex == d.uidHex }
+            val cam = LinkedCamera(
+                id = existing?.id ?: d.uidHex,
+                name = existing?.name?.takeIf { it.isNotBlank() }
+                    ?: ("Cámara " + d.uidText.trim().takeLast(6).ifBlank { d.uidHex.takeLast(6) }),
+                did = existing?.did ?: "",
+                uidText = d.uidText,
+                uidHex = d.uidHex,
+                cameraSsid = existing?.cameraSsid ?: "",
+                ip = d.ip,
+                port = d.port,
+                p2pKey = existing?.p2pKey ?: "",
+                homeSsid = existing?.homeSsid?.ifBlank { current } ?: current,
+                lastSeen = d.lastSeen,
+                status = "En línea en ${current.ifBlank { "red local" }}",
+                active = existing?.active ?: false
+            )
+            CameraStore.upsert(app, cam)
+        }
+        // Mark stored cameras not discovered as offline (unless they are the active streaming one).
+        val foundIds = found.map { it.uidHex }.toSet()
+        for (c in CameraStore.load(app)) {
+            if (!foundIds.contains(c.uidHex) && c.id != activeCameraId) {
+                CameraStore.updateStatus(app, c.id, "No detectada en ${current.ifBlank { "esta red" }}")
+            }
+        }
+        lastScanSummary = if (found.isEmpty()) "No se encontraron cámaras en la WiFi actual."
+        else "${found.size} cámara(s) encontrada(s) en ${current.ifBlank { "la red local" }}."
+        setStep("scan", "Escaneo de cámaras en la WiFi actual",
+            if (found.isEmpty()) StepStatus.WARN else StepStatus.OK, lastScanSummary)
+        return ScanResult(found, lastScanSummary)
+    }
+
+    fun runNetworkDiagnostics(): String {
+        val net = WifiAssistant.findWifiNetwork(app) ?: activeNetwork
+        if (net != null) WifiAssistant.bindProcessToNetwork(app, net)
+        val sb = StringBuilder()
+        sb.append("WiFi: ").append(WifiAssistant.currentSsid(app) ?: "—")
+            .append(" · IP ").append(WifiAssistant.currentWifiIp(app) ?: "—").append('\n')
+        log("=== Diagnóstico de red local ===")
+        setStep("diag", "Diagnóstico de red local", StepStatus.RUNNING, "Buscando cámaras PPPP…")
+        var found = PpppDiscovery.findAll(cameraIp, net, 5000, ::log)
+        if (found.isEmpty() && net != null) found = PpppDiscovery.findAll(cameraIp, null, 5000, ::log)
+        val target = found.firstOrNull()?.ip ?: cameraIp
+        sb.append("UDP 32108 LanSearch: ").append(if (found.isEmpty()) "sin respuesta" else "${found.size} cámara(s)")
+        for (d in found) sb.append("\n  ").append(d.ip).append(':').append(d.port).append(" UID=").append(d.uidText)
+        sb.append('\n')
+        sb.append("IP objetivo para sondas: ").append(target).append('\n')
+        val ports = listOf(21, 80, 443, 554, 6000, 8080, 8192, 32100)
+        val open = ArrayList<Int>()
+        for (p in ports) {
+            val ok = Port6000.probe(target, p, net, 900)
+            if (ok) open.add(p)
+            sb.append("TCP ").append(p).append(": ").append(if (ok) "ABIERTO" else "cerrado/sin respuesta").append('\n')
+        }
+        log("Puertos TCP probados en $target: abiertos=$open")
+        val preview = Port6000.preview(target, net)
+        if (preview != null) {
+            sb.append("TCP 6000 ap_preview: did=").append(preview.did ?: "?")
+                .append(" tnp_uid=").append(preview.tnpUid ?: "?").append('\n')
+            previewDid = preview.did ?: ""
+            previewTnpUid = preview.tnpUid ?: ""
+        } else {
+            sb.append("TCP 6000 ap_preview: sin respuesta\n")
+        }
+        val recovery = KeyRecovery.recover(target, net, ftpConfig(), ::log)
+        if (recovery != null) {
+            sb.append("FTP 21: ").append(recovery.detail).append('\n')
+            sb.append("Claves recuperadas: ").append(recovery.keys.size).append('\n')
+            if (!recovery.p2pid.isNullOrBlank()) sb.append("p2pid: ").append(recovery.p2pid).append('\n')
+            if (!recovery.did.isNullOrBlank()) sb.append("did: ").append(recovery.did).append('\n')
+        } else {
+            sb.append("FTP 21: no disponible\n")
+        }
+        val text = sb.toString()
+        log("Diagnóstico:\n$text")
+        setStep("diag", "Diagnóstico de red local", if (open.isNotEmpty() || found.isNotEmpty()) StepStatus.OK else StepStatus.WARN,
+            "IP $target · TCP abiertos: ${open.ifEmpty { "ninguno" }} · PPPP: ${found.size} cámara(s)")
+        return text
     }
 
     // ------------------------- API local -------------------------
@@ -539,12 +1115,15 @@ object Engine : ApiHandler {
         sb.append(",\"message\":").append(LocalApiServer.jsonString(stateMessage))
         sb.append(",\"lastError\":").append(LocalApiServer.jsonString(lastError))
         sb.append(",\"uptimeSec\":").append(uptime)
+        sb.append(",\"activeCameraId\":").append(LocalApiServer.jsonString(activeCameraId))
+        sb.append(",\"tnpVersion\":").append(tnpVersionUsed)
         sb.append(",\"camera\":{")
         sb.append("\"ip\":").append(LocalApiServer.jsonString(cameraIpFound.ifEmpty { cameraIp }))
         sb.append(",\"port\":").append(cameraPortFound)
         sb.append(",\"uid\":").append(LocalApiServer.jsonString(uidText))
         sb.append(",\"uidHex\":").append(LocalApiServer.jsonString(uidHex))
         sb.append(",\"firmware\":").append(LocalApiServer.jsonString(firmware))
+        sb.append(",\"did\":").append(LocalApiServer.jsonString(previewDid.ifEmpty { recoveryDid }))
         val ci = cameraInfo
         sb.append(",\"hardwareVersion\":").append(ci?.hardwareVersion ?: -1)
         sb.append(",\"interfaceVersion\":").append(ci?.interfaceVersion ?: -1)
@@ -584,7 +1163,7 @@ object Engine : ApiHandler {
         val sb = StringBuilder("{\"ok\":true")
         sb.append(",\"name\":\"YI IoT Bulb\"")
         sb.append(",\"model\":\"YI IoT E27\"")
-        sb.append(",\"deviceId\":").append(LocalApiServer.jsonString(camDeviceId))
+        sb.append(",\"deviceId\":").append(LocalApiServer.jsonString(previewDid.ifEmpty { recoveryDid }.ifEmpty { camDeviceId }))
         sb.append(",\"serial\":").append(LocalApiServer.jsonString(camSerial))
         sb.append(",\"mac\":").append(LocalApiServer.jsonString(camMac))
         sb.append(",\"configuredIp\":").append(LocalApiServer.jsonString(cameraIp))
@@ -595,6 +1174,7 @@ object Engine : ApiHandler {
         sb.append(",\"firmware\":").append(LocalApiServer.jsonString(firmware))
         sb.append(",\"ftpKeyRecovered\":").append(ftpKeyFound)
         sb.append(",\"recoveryP2pId\":").append(LocalApiServer.jsonString(recoveryP2pId))
+        sb.append(",\"tnpVersion\":").append(tnpVersionUsed)
         if (ci != null) {
             sb.append(",\"info\":{")
             sb.append("\"hardwareVersion\":").append(ci.hardwareVersion)
@@ -614,6 +1194,74 @@ object Engine : ApiHandler {
             sb.append("}")
         }
         sb.append("}")
+        return sb.toString()
+    }
+
+    override fun camerasJson(): String {
+        val list = CameraStore.load(app)
+        val sb = StringBuilder("{\"ok\":true,\"activeCameraId\":").append(LocalApiServer.jsonString(activeCameraId))
+        sb.append(",\"cameras\":[")
+        list.forEachIndexed { i, c ->
+            if (i > 0) sb.append(',')
+            sb.append('{')
+            sb.append("\"id\":").append(LocalApiServer.jsonString(c.id))
+            sb.append(",\"name\":").append(LocalApiServer.jsonString(c.name))
+            sb.append(",\"did\":").append(LocalApiServer.jsonString(c.did))
+            sb.append(",\"uid\":").append(LocalApiServer.jsonString(c.uidText))
+            sb.append(",\"uidHex\":").append(LocalApiServer.jsonString(c.uidHex))
+            sb.append(",\"cameraSsid\":").append(LocalApiServer.jsonString(c.cameraSsid))
+            sb.append(",\"ip\":").append(LocalApiServer.jsonString(c.ip))
+            sb.append(",\"port\":").append(c.port)
+            sb.append(",\"homeSsid\":").append(LocalApiServer.jsonString(c.homeSsid))
+            sb.append(",\"status\":").append(LocalApiServer.jsonString(c.status))
+            sb.append(",\"lastSeen\":").append(c.lastSeen)
+            sb.append(",\"active\":").append(c.id == activeCameraId)
+            sb.append("}")
+        }
+        sb.append("],\"scan\":").append(LocalApiServer.jsonString(lastScanSummary)).append('}')
+        return sb.toString()
+    }
+
+    override fun diagnosticsJson(): String {
+        val sb = StringBuilder("{\"ok\":true")
+        sb.append(",\"steps\":[")
+        diagSteps().forEachIndexed { i, s ->
+            if (i > 0) sb.append(',')
+            sb.append("{\"id\":").append(LocalApiServer.jsonString(s.id))
+            sb.append(",\"label\":").append(LocalApiServer.jsonString(s.label))
+            sb.append(",\"status\":\"").append(s.status.name.lowercase()).append("\"")
+            sb.append(",\"detail\":").append(LocalApiServer.jsonString(s.detail)).append('}')
+        }
+        sb.append("],\"candidates\":[")
+        candidateLogSnapshot().forEachIndexed { i, c ->
+            if (i > 0) sb.append(',')
+            sb.append(LocalApiServer.jsonString(c))
+        }
+        sb.append("],\"tnpVersion\":").append(tnpVersionUsed)
+        sb.append(",\"preview\":{\"did\":").append(LocalApiServer.jsonString(previewDid))
+        sb.append(",\"tnpUid\":").append(LocalApiServer.jsonString(previewTnpUid)).append('}')
+        sb.append(",\"recovery\":{\"p2pid\":").append(LocalApiServer.jsonString(recoveryP2pId))
+        sb.append(",\"ssid\":").append(LocalApiServer.jsonString(recoverySsid))
+        sb.append(",\"did\":").append(LocalApiServer.jsonString(recoveryDid))
+        sb.append(",\"bindKeyFound\":").append(recoveryBindKey.isNotBlank()).append('}')
+        sb.append(",\"provisionStatus\":").append(LocalApiServer.jsonString(provisionStatus))
+        sb.append('}')
+        return sb.toString()
+    }
+
+    override fun scanJson(): String {
+        val result = scanLinkedCameras()
+        val sb = StringBuilder("{\"ok\":true,\"found\":").append(result.cameras.size)
+        sb.append(",\"note\":").append(LocalApiServer.jsonString(result.note))
+        sb.append(",\"cameras\":[")
+        result.cameras.forEachIndexed { i, d ->
+            if (i > 0) sb.append(',')
+            sb.append("{\"uid\":").append(LocalApiServer.jsonString(d.uidText))
+            sb.append(",\"uidHex\":").append(LocalApiServer.jsonString(d.uidHex))
+            sb.append(",\"ip\":").append(LocalApiServer.jsonString(d.ip))
+            sb.append(",\"port\":").append(d.port).append('}')
+        }
+        sb.append("]}")
         return sb.toString()
     }
 
@@ -682,7 +1330,6 @@ object Engine : ApiHandler {
         return try {
             synchronized(cmdLock) {
                 val tr = requireTransport()
-                // 0x4869: 0 = LED ON, 1 = LED OFF (fire-and-forget, como la app oficial)
                 tr.executeNoWait(Tnp.CMD_LED_REQ, Tnp.beInt(if (on) 0 else 1))
             }
             "{\"ok\":true,\"led\":$on,\"sent\":true}"
@@ -754,7 +1401,7 @@ object Engine : ApiHandler {
     }
 
     override fun reconnect(): String {
-        if (!connecting.get()) Thread({ startConnect() }, "YiReconnectReq").start()
+        if (!connecting.get()) Thread({ startConnect() }, "YiReconnectReq").apply { isDaemon = true; start() }
         return "{\"ok\":true,\"message\":\"Reconectando\"}"
     }
 

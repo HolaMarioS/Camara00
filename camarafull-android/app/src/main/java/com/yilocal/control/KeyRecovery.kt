@@ -12,7 +12,21 @@ data class RecoveryResult(
     val keys: List<String>,
     val p2pid: String?,
     val ssid: String?,
-    val wifiPassword: String?
+    val wifiPassword: String?,
+    val bindKey: String? = null,
+    val did: String? = null,
+    val devKey: String? = null,
+    val detail: String = ""
+)
+
+data class FtpConfig(
+    val enabled: Boolean = true,
+    val host: String = "",
+    val port: Int = 21,
+    val user: String = "",
+    val pass: String = "",
+    val tryCommon: Boolean = true,
+    val extraPath: String = ""
 )
 
 /**
@@ -21,7 +35,7 @@ data class RecoveryResult(
  * cameras expose root FTP with an empty or default maintenance password while in AP mode.
  */
 object KeyRecovery {
-    private val CREDENTIALS = listOf(
+    private val COMMON_CREDENTIALS = listOf(
         "root" to "",
         "root" to "yunyi666",
         "root" to "12345678",
@@ -41,22 +55,45 @@ object KeyRecovery {
         "/etc/jffs2/device.conf",
         "/etc/jffs2/p2p.conf",
         "/etc/yi_cfg.ini",
-        "/etc/yi.conf"
+        "/etc/yi.conf",
+        "/data/yi_cfg.ini",
+        "/data/yi.conf",
+        "/etc/jffs2/yi_cfg.ini.bak"
     )
 
-    fun recover(ip: String, network: Network?, log: (String) -> Unit): RecoveryResult? {
-        for ((user, pass) in CREDENTIALS) {
+    fun recover(ip: String, network: Network?, log: (String) -> Unit): RecoveryResult? =
+        recover(ip, network, FtpConfig(), log)
+
+    fun recover(ip: String, network: Network?, config: FtpConfig, log: (String) -> Unit): RecoveryResult? {
+        if (!config.enabled) {
+            log("Recuperación FTP desactivada en Ajustes.")
+            return null
+        }
+        val host = config.host.trim().ifEmpty { ip }
+        val credentials = ArrayList<Pair<String, String>>()
+        if (config.user.isNotBlank()) credentials.add(config.user.trim() to config.pass)
+        if (config.tryCommon) {
+            for (c in COMMON_CREDENTIALS) {
+                if (!credentials.contains(c)) credentials.add(c)
+            }
+        }
+        if (credentials.isEmpty()) {
+            log("No hay credenciales FTP configuradas.")
+            return null
+        }
+        for ((user, pass) in credentials) {
             var ftp: FtpClient? = null
             try {
-                ftp = FtpClient(ip, network)
+                ftp = FtpClient(host, network, config.port)
                 if (!ftp.login(user, pass)) {
                     ftp.close()
                     continue
                 }
                 log("FTP de mantenimiento accesible (usuario $user). Leyendo configuración…")
                 val contents = LinkedHashMap<String, String>()
+                val customPath = config.extraPath.trim()
                 fun load(path: String) {
-                    if (contents.containsKey(path)) return
+                    if (path.isBlank() || contents.containsKey(path)) return
                     val bytes = try {
                         ftp.readFile(path, 256 * 1024)
                     } catch (_: Throwable) {
@@ -66,6 +103,7 @@ object KeyRecovery {
                         contents[path] = String(bytes, Charsets.ISO_8859_1)
                     }
                 }
+                if (customPath.isNotEmpty()) load(customPath)
                 for (path in FILES) load(path)
                 if (parse(contents).keys.isEmpty()) {
                     val names = try {
@@ -92,12 +130,14 @@ object KeyRecovery {
                     return null
                 }
                 val parsed = parse(contents)
+                val detail = "FTP OK ($user@$host:${config.port}); archivos: " +
+                    (contents.keys.joinToString(", ").ifEmpty { "ninguno" })
                 if (parsed.keys.isNotEmpty()) {
-                    log("Clave local recuperada por FTP (${parsed.keys.size} candidato(s)).")
+                    log("Clave local recuperada por FTP (${parsed.keys.size} candidato(s)). $detail")
                 } else {
-                    log("FTP accesible, pero no se encontró lastP2pPwd en la configuración.")
+                    log("FTP accesible, pero no se encontró lastP2pPwd en la configuración. $detail")
                 }
-                return parsed
+                return parsed.copy(detail = detail)
             } catch (e: Throwable) {
                 try {
                     ftp?.close()
@@ -108,7 +148,7 @@ object KeyRecovery {
                 }
             }
         }
-        log("FTP de mantenimiento no disponible (puerto 21).")
+        log("FTP de mantenimiento no disponible en $host:${config.port}.")
         return null
     }
 
@@ -118,6 +158,8 @@ object KeyRecovery {
         var devKey: String? = null
         var ssid: String? = null
         var wifiPassword: String? = null
+        var bindKey: String? = null
+        var did: String? = null
         var inWireless = false
         for ((path, text) in files) {
             val lines = text.split('\n')
@@ -143,6 +185,12 @@ object KeyRecovery {
                     k == "dev_key" -> {
                         if (v.isNotBlank()) devKey = v
                     }
+                    k == "dev_id" || k == "did" || k == "device_id" -> {
+                        if (did == null && v.isNotBlank()) did = v
+                    }
+                    k == "bindkey" || k == "bind_key" || k == "ap_bindkey" || k == "qr_bindkey" -> {
+                        if (bindKey == null && v.isNotBlank()) bindKey = v
+                    }
                     path.endsWith("anyka_cfg.ini") || path.endsWith("anyka_conf.ini") -> {
                         if (inWireless && k == "ssid" && v.isNotBlank()) ssid = v
                         if (inWireless && (k == "password" || k == "psk" || k == "passwd") && v.isNotBlank()) wifiPassword = v
@@ -157,7 +205,7 @@ object KeyRecovery {
         if (keys.isEmpty() && devKey != null && isPrintableKey(devKey)) {
             addKey(keys, devKey)
         }
-        return RecoveryResult(keys, p2pid, ssid, wifiPassword)
+        return RecoveryResult(keys, p2pid, ssid, wifiPassword, bindKey, did, devKey)
     }
 
     private fun isPrintableKey(v: String): Boolean =
@@ -167,7 +215,7 @@ object KeyRecovery {
         if (key.isNotEmpty() && !list.contains(key)) list.add(key)
     }
 
-    private class FtpClient(host: String, private val network: Network?) {
+    private class FtpClient(host: String, private val network: Network?, private val port: Int = 21) {
         private val host: String = host
         private val control = Socket()
         private lateinit var reader: java.io.BufferedReader
@@ -177,7 +225,7 @@ object KeyRecovery {
             if (network != null) {
                 try { network.bindSocket(control) } catch (_: Throwable) {}
             }
-            control.connect(InetSocketAddress(host, 21), 1500)
+            control.connect(InetSocketAddress(host, port), 1500)
             control.soTimeout = 3000
             reader = control.getInputStream().reader(Charsets.ISO_8859_1).buffered()
             writer = OutputStreamWriter(control.getOutputStream(), Charsets.ISO_8859_1)

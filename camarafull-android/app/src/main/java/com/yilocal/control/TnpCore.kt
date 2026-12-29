@@ -44,6 +44,12 @@ object Tnp {
     const val CMD_PTZ_MOVE = 0x4012
     const val CMD_PTZ_STOP = 0x4013
     const val CMD_RESTART = 0x1309
+    const val CMD_SET_WIFI_INFO_REQ = 0x1400
+    const val CMD_SET_WIFI_INFO_RESP = 0x1401
+    const val CMD_SET_NEW_WIFI_REQ = 0x1405
+    const val CMD_SET_NEW_WIFI_RESP = 0x1406
+    const val CMD_SET_AP_MODE_REQ = 0x5C00
+    const val CMD_SET_AP_MODE_RESP = 0x5C01
     const val CMD_LED_REQ = 0x4869
     const val CMD_LED_RESP = 0x4877
     const val CMD_CAMERA_SLEEP_REQ = 0x4868
@@ -158,7 +164,7 @@ object Tnp {
         return out
     }
 
-    fun parseCommandReply(body: ByteArray, ability: Int): CommandReply? {
+    fun parseCommandReply(body: ByteArray, ability: Int, version: Int = TNP_VERSION): CommandReply? {
         if (body.size < 40) return null
         val command = getU16(body, 0)
         val number = getU16(body, 2)
@@ -167,10 +173,10 @@ object Tnp {
         val result = getU32signed(body, 8)
         val start = 40 + extra
         if (start < 0 || start + size > body.size) return null
-        return CommandReply(command, number, result, body.copyOfRange(start, start + size), ability)
+        return CommandReply(command, number, result, body.copyOfRange(start, start + size), ability, version)
     }
 
-    fun parseVideoFrame(body: ByteArray, channel: Int, key: String): VideoFrame? {
+    fun parseVideoFrame(body: ByteArray, channel: Int, key: String, decryptMedia: Boolean = true): VideoFrame? {
         if (body.size < 24) return null
         val codec = getU16(body, 0)
         val flags = body[2].toInt() and 0xFF
@@ -185,9 +191,13 @@ object Tnp {
         val millis = getU32signed(body, 20)
         var data = body.copyOfRange(24, body.size)
         val keyframe = channel == 2 || channel == 4 || ((channel == 6 || channel == 7) && (flags and 1) == 1)
-        if (keyframe && key.length == 15 && data.size >= 36) {
+        // AP/factory mode disables media encryption; stock station mode AES-encrypts I-frame bytes 4..35.
+        if (keyframe && key.length == 15 && data.size >= 36 && decryptMedia) {
             try {
-                data = decryptIFrame(data, key)
+                val dec = decryptIFrame(data, key)
+                if (looksLikeNal(dec, 4) || !looksLikeNal(data, 4)) {
+                    data = dec
+                }
             } catch (_: Throwable) {
                 // Keep raw bytes if the device uses a different media key.
             }
@@ -208,6 +218,24 @@ object Tnp {
             useCount = useCount,
             day = day
         )
+    }
+
+    private fun looksLikeNal(data: ByteArray, off: Int): Boolean {
+        if (off >= data.size) return false
+        if (hasAnnexBStart(data, off)) return true
+        val b = data[off].toInt() and 0xFF
+        if ((b and 0x80) != 0) return false
+        val h264 = b and 0x1F
+        if (h264 in 1..12) return true
+        val h265 = (b ushr 1) and 0x3F
+        return h265 in 0..40
+    }
+
+    private fun hasAnnexBStart(data: ByteArray, off: Int): Boolean {
+        if (off + 3 <= data.size && data[off].toInt() == 0 && data[off + 1].toInt() == 0 &&
+            ((data[off + 2].toInt() == 1) || (off + 4 <= data.size && data[off + 2].toInt() == 0 && data[off + 3].toInt() == 1))
+        ) return true
+        return false
     }
 
     private fun decryptIFrame(data: ByteArray, key: String): ByteArray {
@@ -343,7 +371,8 @@ data class CommandReply(
     val number: Int,
     val result: Int,
     val data: ByteArray,
-    val ability: Int
+    val ability: Int,
+    val version: Int = Tnp.TNP_VERSION
 )
 
 data class VideoFrame(

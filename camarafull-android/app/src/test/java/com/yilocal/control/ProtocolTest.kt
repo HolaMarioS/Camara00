@@ -106,7 +106,8 @@ class ProtocolTest {
         val key = "123456789012345"
         val aes = Cipher.getInstance("AES/ECB/NoPadding")
         aes.init(Cipher.ENCRYPT_MODE, SecretKeySpec((key + "0").toByteArray(Charsets.US_ASCII), "AES"))
-        val plain = ByteArray(36) { (it + 1).toByte() }
+        val plain = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x18,
+            0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte(), 9, 8, 7, 6, 5, 4, 3, 2, 0x2A, 0x2B, 0x2C, 0x2D)
         val encrypted = aes.doFinal(plain.copyOfRange(4, 36))
         val payload = byteArrayOf(9, 8, 7, 6) + encrypted + ByteArray(10) { 0x55 }
         val hdr = ByteArray(24)

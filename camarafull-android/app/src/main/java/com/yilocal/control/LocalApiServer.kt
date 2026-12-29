@@ -26,6 +26,9 @@ interface ApiHandler {
     fun reboot(): String
     fun reconnect(): String
     fun logLines(limit: Int): List<String>
+    fun camerasJson(): String = "{\"ok\":true,\"cameras\":[]}"
+    fun diagnosticsJson(): String = "{\"ok\":true,\"steps\":[]}"
+    fun scanJson(): String = "{\"ok\":false,\"error\":\"Escaneo no disponible\"}"
 }
 
 class LocalApiServer(
@@ -162,6 +165,9 @@ class LocalApiServer(
             when {
                 path == "/api/v1/status" && method == "GET" -> respondJson(output, 200, handler.statusJson())
                 path == "/api/v1/camera" && method == "GET" -> respondJson(output, 200, handler.cameraJson())
+                path == "/api/v1/cameras" && method == "GET" -> respondJson(output, 200, handler.camerasJson())
+                path == "/api/v1/diagnostics" && method == "GET" -> respondJson(output, 200, handler.diagnosticsJson())
+                path == "/api/v1/scan" && method == "POST" -> respondJson(output, 200, handler.scanJson())
                 path == "/api/v1/stream.mjpg" || path == "/api/v1/stream" -> {
                     if (method != "GET") {
                         respondJson(output, 405, errorJson("Método no permitido"))

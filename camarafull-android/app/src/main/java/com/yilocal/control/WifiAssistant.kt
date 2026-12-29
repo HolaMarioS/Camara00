@@ -102,6 +102,22 @@ object WifiAssistant {
         }
     }
 
+    /**
+     * Makes the selected WiFi network the process default (API 23+). This is what makes
+     * UDP broadcast discovery and FTP work on Android 7 when mobile data is active or a VPN
+     * is installed; the camera has no Internet, so Android would otherwise prefer mobile data.
+     */
+    fun bindProcessToNetwork(context: Context, network: Network?) {
+        try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.bindProcessToNetwork(network)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun connectToAp(context: Context, ssid: String, password: String, timeoutMs: Long = 30000, log: (String) -> Unit): Network? =
+        connectToCameraAp(context, ssid, password, timeoutMs, log)
+
     fun hasVpn(context: Context): Boolean {
         return try {
             val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager

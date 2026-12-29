@@ -26,6 +26,7 @@ class EngineIntegrationTest {
         private val running = AtomicBoolean(true)
         private val outSeq = IntArray(8)
         @Volatile var client: InetSocketAddress? = null
+        @Volatile var wifiPayload: ByteArray? = null
         private val uid = "TNPABC12".toByteArray() + byteArrayOf(0, 0, 0x01, 0xE2.toByte()) + "XYZ".toByteArray() + ByteArray(5)
         private val worker: Thread
 
@@ -81,6 +82,11 @@ class EngineIntegrationTest {
                 0x2345 -> {
                     sendVideo(2, true, 1)
                     sendVideo(3, false, 2)
+                }
+                0x1400 -> {
+                    val payloadSize = Tnp.getU16(body, 6)
+                    wifiPayload = body.copyOfRange(40, minOf(body.size, 40 + payloadSize))
+                    reply(number, 0x0331, 0, ByteArray(0))
                 }
                 else -> reply(number, (command + 1) and 0xFFFF, 0, ByteArray(0))
             }
@@ -171,5 +177,31 @@ class EngineIntegrationTest {
         assertTrue(status.contains("\"firmware\":\"6.0.24.10_TEST\""))
         assertTrue(Engine.cameraJson().contains("TNPABC12"))
         assertTrue(Engine.logSnapshot(100).any { it.contains("Autenticación correcta") })
+    }
+
+    @Test
+    fun provisionCameraSendsHomeWifiOverTnp() {
+        val app = RuntimeEnvironment.getApplication()
+        Engine.init(app)
+        Engine.cameraIp = "127.0.0.1"
+        Engine.cameraSsid = ""
+        Engine.autoConnectAp = false
+        Engine.userKey = "abcdefghijklmno"
+        Engine.deviceKey = ""
+        Engine.manualP2pKey = ""
+        Engine.autoReconnect = false
+        Engine.ftpEnabled = false
+        val result = Engine.provisionCurrentCamera("MiCasa", "ClaveCasa123", "", false)
+        assertTrue("Resultado: ${result.message}", result.ok)
+        assertTrue(result.usedTnp)
+        val payload = camera.wifiPayload
+        assertTrue("No se recibió 0x1400", payload != null)
+        val text = String(payload!!, Charsets.UTF_8)
+        assertTrue("Payload inesperado: $text", text.startsWith("MiCasa\nClaveCasa123\n"))
+        val cameras = CameraStore.load(Engine.app)
+        assertTrue("Cámaras: $cameras", cameras.any { it.homeSsid == "MiCasa" && it.uidText.startsWith("TNPABC12") })
+        assertTrue(Engine.diagSteps().any { it.id == "bridge" && it.status == StepStatus.OK })
+        assertTrue(Engine.diagnosticsJson().contains("\"provisionStatus\""))
+        assertTrue(Engine.camerasJson().contains("MiCasa"))
     }
 }

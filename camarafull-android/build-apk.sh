@@ -15,14 +15,36 @@ if [ ! -f "$KS" ]; then
   exit 1
 fi
 
-"$GRADLE" --no-daemon testDebugUnitTest assembleRelease
+sign_release() {
+  local src="$1" out="$2"
+  local tmp="build-dist/_tmp-unsigned.apk"
+  local aligned="build-dist/_tmp-aligned.apk"
+  cp "$src" "$tmp"
+  # Remove AGP's unsigned META-INF metadata so the v1 JAR signature is clean.
+  zip -q -d "$tmp" 'META-INF/*' >/dev/null 2>&1 || true
+  "$BT/zipalign" -f 4 "$tmp" "$aligned"
+  "$BT/apksigner" sign \
+    --min-sdk-version 23 \
+    --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false \
+    --ks "$KS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --ks-key-alias "$KEY_ALIAS" \
+    --out "$out" "$aligned"
+  "$BT/apksigner" verify --verbose --min-sdk-version 23 "$out"
+  rm -f "$tmp" "$aligned"
+}
+
 mkdir -p build-dist
-"$BT/zipalign" -f 4 app/build/outputs/apk/release/app-release.apk build-dist/app-release-aligned.apk
-"$BT/apksigner" sign \
-  --min-sdk-version 23 \
-  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false \
-  --ks "$KS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --ks-key-alias "$KEY_ALIAS" \
-  --out build-dist/CamaraFull-1.0.0.apk build-dist/app-release-aligned.apk
-"$BT/apksigner" verify --verbose --min-sdk-version 23 build-dist/CamaraFull-1.0.0.apk
-cp build-dist/CamaraFull-1.0.0.apk ../
-echo "APK listo: ../CamaraFull-1.0.0.apk"
+
+# Main APK: Android 7+ (minSdk 24, target 30)
+"$GRADLE" --no-daemon testDebugUnitTest assembleRelease
+sign_release app/build/outputs/apk/release/app-release.apk build-dist/CamaraFull-1.1.0.apk
+
+# Compatibility APK: minSdk 23 for a Huawei P10 reporting API 23 / Android 6
+"$GRADLE" --no-daemon -PcompatApi23=true assembleRelease
+sign_release app/build/outputs/apk/release/app-release.apk build-dist/CamaraFull-1.1.0-compat-api23.apk
+
+# Restore main build outputs for later debug/test runs
+"$GRADLE" --no-daemon assembleRelease >/dev/null
+
+cp build-dist/CamaraFull-1.1.0.apk ../CamaraFull-1.1.0.apk
+cp build-dist/CamaraFull-1.1.0-compat-api23.apk ../CamaraFull-1.1.0-compat-api23.apk
+echo "APKs listos: ../CamaraFull-1.1.0.apk y ../CamaraFull-1.1.0-compat-api23.apk"

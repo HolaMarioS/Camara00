@@ -8,6 +8,8 @@ Uso:
   python3 api-cliente-ejemplo.py --host 192.168.10.20 ptz left 300
   python3 api-cliente-ejemplo.py --host 192.168.10.20 light auto
   python3 api-cliente-ejemplo.py --host 192.168.10.20 resolution sd
+  python3 api-cliente-ejemplo.py --host 192.168.10.20 cameras
+  python3 api-cliente-ejemplo.py --host 192.168.10.20 diagnostics
   python3 api-cliente-ejemplo.py --host 192.168.10.20 stream 2
 """
 import argparse
@@ -46,6 +48,9 @@ class CamaraFullApi:
 
     def status(self): return self.json("GET", "/api/v1/status")
     def camera(self): return self.json("GET", "/api/v1/camera")
+    def cameras(self): return self.json("GET", "/api/v1/cameras")
+    def diagnostics(self): return self.json("GET", "/api/v1/diagnostics")
+    def scan(self): return self.json("POST", "/api/v1/scan", {})
     def ptz(self, direction, ms=300): return self.json("POST", "/api/v1/ptz", {"direction": direction, "duration_ms": ms})
     def light(self, mode): return self.json("POST", "/api/v1/light", {"mode": mode})
     def led(self, on): return self.json("POST", "/api/v1/led", {"on": bool(on)})
@@ -102,7 +107,7 @@ def main():
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--key", default=os.environ.get("CAMARAFULL_API_KEY", ""))
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status"); sub.add_parser("camera")
+    sub.add_parser("status"); sub.add_parser("camera"); sub.add_parser("cameras"); sub.add_parser("diagnostics"); sub.add_parser("scan")
     s = sub.add_parser("snapshot"); s.add_argument("out")
     s = sub.add_parser("stream"); s.add_argument("fps", type=int, nargs="?", default=1); s.add_argument("out", nargs="?", default="stream.mjpeg")
     s = sub.add_parser("ptz"); s.add_argument("direction"); s.add_argument("ms", type=int, nargs="?", default=300)
@@ -119,6 +124,9 @@ def main():
     api = CamaraFullApi(a.host, a.port, a.key)
     if a.cmd == "status": r = api.status()
     elif a.cmd == "camera": r = api.camera()
+    elif a.cmd == "cameras": r = api.cameras()
+    elif a.cmd == "diagnostics": r = api.diagnostics()
+    elif a.cmd == "scan": r = api.scan()
     elif a.cmd == "snapshot": r = {"ok": True, "bytes": api.snapshot(a.out), "file": a.out}
     elif a.cmd == "stream": api.stream(a.fps, a.out); r = {"ok": True, "file": a.out}
     elif a.cmd == "ptz": r = api.ptz(a.direction, a.ms)

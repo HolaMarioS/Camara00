@@ -48,6 +48,27 @@ class MainActivity : Activity() {
     private lateinit var etApPass: EditText
     private lateinit var etKey: EditText
     private lateinit var etPort: EditText
+    private lateinit var etManualKey: EditText
+    private lateinit var etUserKey: EditText
+    private lateinit var etLabelPass: EditText
+    private lateinit var etFtpHost: EditText
+    private lateinit var etFtpPort: EditText
+    private lateinit var etFtpUser: EditText
+    private lateinit var etFtpPass: EditText
+    private lateinit var etFtpExtraPath: EditText
+    private lateinit var cbFtpEnabled: CheckBox
+    private lateinit var cbFtpCommon: CheckBox
+    private lateinit var cbReturnHome: CheckBox
+    private lateinit var etHomeSsid: EditText
+    private lateinit var etHomePass: EditText
+    private lateinit var etBindKey: EditText
+    private lateinit var btnBridge: Button
+    private lateinit var btnScanCams: Button
+    private lateinit var btnDiag: Button
+    private lateinit var tvBridgeStatus: TextView
+    private lateinit var bridgeList: LinearLayout
+    private lateinit var tvSteps: TextView
+    private var bridgeListSignature: String = ""
     private lateinit var cbConnectAp: CheckBox
     private lateinit var cbReconnect: CheckBox
     private lateinit var btnConnect: Button
@@ -193,21 +214,35 @@ class MainActivity : Activity() {
 
     private fun saveFields() {
         val port = etPort.text.toString().toIntOrNull() ?: 8080
-        val existingDeviceKey = Engine.deviceKey
+        val ftpPort = etFtpPort.text.toString().toIntOrNull() ?: 21
         Engine.saveConfig(
-            ip = etIp.text.toString(),
-            ssid = etSsid.text.toString(),
-            apPass = etApPass.text.toString(),
-            keyInput = etKey.text.toString(),
-            keyDevice = existingDeviceKey,
-            deviceId = Engine.camDeviceId,
-            serial = Engine.camSerial,
-            mac = Engine.camMac,
-            port = port,
-            newApiKey = Engine.apiKey,
-            reconnect = cbReconnect.isChecked,
-            connectAp = cbConnectAp.isChecked,
-            resolution = Engine.preferredResolution
+            EngineConfig(
+                ip = etIp.text.toString(),
+                ssid = etSsid.text.toString(),
+                apPass = etApPass.text.toString(),
+                labelPass = etLabelPass.text.toString(),
+                manualKey = etManualKey.text.toString(),
+                userKey = etUserKey.text.toString(),
+                deviceKey = etKey.text.toString(),
+                ftpEnabled = cbFtpEnabled.isChecked,
+                ftpHost = etFtpHost.text.toString(),
+                ftpPort = ftpPort,
+                ftpUser = etFtpUser.text.toString(),
+                ftpPass = etFtpPass.text.toString(),
+                ftpTryCommon = cbFtpCommon.isChecked,
+                ftpExtraPath = etFtpExtraPath.text.toString(),
+                homeSsid = etHomeSsid.text.toString(),
+                homePass = etHomePass.text.toString(),
+                bindKey = etBindKey.text.toString(),
+                deviceId = Engine.camDeviceId,
+                serial = Engine.camSerial,
+                mac = Engine.camMac,
+                apiPort = port,
+                newApiKey = Engine.apiKey,
+                reconnect = cbReconnect.isChecked,
+                connectAp = cbConnectAp.isChecked,
+                resolution = Engine.preferredResolution
+            )
         )
     }
 
@@ -235,7 +270,7 @@ class MainActivity : Activity() {
         header.addView(title)
 
         val subtitle = TextView(this)
-        subtitle.text = "Control local de cámara YI IoT · PPPP/TNP · sin nube"
+        subtitle.text = "v1.1.0 · Control local YI IoT (PPPP/TNP) · puente WiFi multi-cámara"
         subtitle.textSize = 12f
         subtitle.setTextColor(Color.parseColor("#B9DED8"))
         header.addView(subtitle)
@@ -278,6 +313,7 @@ class MainActivity : Activity() {
         buildConnectionCard(content)
         buildVideoCard(content)
         buildControlsCard(content)
+        buildBridgeCard(content)
         buildApiCard(content)
         buildDiagnosticsCard(content)
 
@@ -299,23 +335,72 @@ class MainActivity : Activity() {
         card.addView(
             Ui.label(
                 this,
-                "Un solo botón: conecta la WiFi de la cámara, enlaza los sockets a esa red aunque haya VPN o datos móviles, descubre la cámara por UDP 32108, recupera la clave local por FTP, autentica y solicita el vídeo."
+                "Un solo botón: conecta la WiFi de la cámara, enlaza proceso y sockets a esa red aunque haya VPN o datos móviles, descubre la cámara por UDP 32108, prueba claves (manual, FTP, guardada, etiqueta), autentica TNP y solicita el vídeo."
             )
         )
         etIp = Ui.edit(this, "IP de la cámara (192.168.10.1)", Engine.cameraIp)
         Ui.fieldRow(this, card, "IP LOCAL DE LA CÁMARA", etIp)
         etSsid = Ui.edit(this, "SSID WiFi de la cámara", Engine.cameraSsid)
-        Ui.fieldRow(this, card, "RED WiFi DE LA CÁMARA (AP)", etSsid)
-        etApPass = Ui.edit(this, "Contraseña del AP", Engine.apPassword)
+        Ui.fieldRow(this, card, "RED WiFi DE LA CÁMARA (AP O WiFi DE CASA)", etSsid)
+        etApPass = Ui.edit(this, "Contraseña del AP / WiFi", Engine.apPassword)
         Ui.fieldRow(this, card, "CONTRASEÑA DE LA WiFi AP / ETIQUETA", etApPass)
-        etKey = Ui.edit(this, "Clave local de 15 caracteres (opcional)", if (Engine.userKey.isNotBlank()) Engine.userKey else Engine.deviceKey)
-        Ui.fieldRow(this, card, "CLAVE DEL DISPOSITIVO (SE RECUPERA POR FTP)", etKey)
+
+        card.addView(Ui.divider(this))
+        card.addView(Ui.title(this, "Autenticación de la cámara"))
+        card.addView(
+            Ui.label(
+                this,
+                "Se prueban en orden: clave P2P manual → claves recuperadas por FTP → clave guardada para este UID → device key → user key → contraseña de etiqueta → 12345678. Si una clave es rechazada se prueba la siguiente en la misma sesión PPPP."
+            )
+        )
+        etManualKey = Ui.edit(this, "Clave P2P manual de 15 caracteres (opcional, se prueba primero)", Engine.manualP2pKey)
+        Ui.fieldRow(this, card, "CLAVE P2P MANUAL", etManualKey)
+        etLabelPass = Ui.edit(this, "Contraseña de etiqueta / etiqueta WiFi", Engine.labelPassword)
+        Ui.fieldRow(this, card, "CONTRASEÑA DE ETIQUETA (POR DEFECTO 12345678)", etLabelPass)
+        etUserKey = Ui.edit(this, "User key (opcional)", Engine.userKey)
+        Ui.fieldRow(this, card, "USER KEY", etUserKey)
+        etKey = Ui.edit(this, "Device key / dev_key de 15 caracteres (opcional)", Engine.deviceKey)
+        Ui.fieldRow(this, card, "DEVICE KEY / CLAVE GUARDADA", etKey)
+
+        card.addView(Ui.divider(this))
+        card.addView(Ui.title(this, "Recuperación por FTP (solo lectura)"))
+        val ftpRow1 = Ui.row(this)
+        cbFtpEnabled = CheckBox(this)
+        cbFtpEnabled.text = "Activar FTP"
+        cbFtpEnabled.textSize = 12f
+        cbFtpEnabled.setTextColor(Palette.INK)
+        cbFtpEnabled.isChecked = Engine.ftpEnabled
+        cbFtpCommon = CheckBox(this)
+        cbFtpCommon.text = "Probar credenciales comunes"
+        cbFtpCommon.textSize = 12f
+        cbFtpCommon.setTextColor(Palette.INK)
+        cbFtpCommon.isChecked = Engine.ftpTryCommon
+        ftpRow1.addView(cbFtpEnabled, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        ftpRow1.addView(cbFtpCommon, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f))
+        card.addView(ftpRow1)
+
+        val ftpRow2 = Ui.row(this)
+        etFtpHost = Ui.edit(this, "Host (vacío = IP cámara)", Engine.ftpHost)
+        etFtpPort = Ui.edit(this, "Puerto 21", Engine.ftpPort.toString(), numeric = true)
+        ftpRow2.addView(etFtpHost, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f))
+        ftpRow2.addView(etFtpPort, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(ftpRow2)
+        val ftpRow3 = Ui.row(this)
+        etFtpUser = Ui.edit(this, "Usuario FTP (opcional)", Engine.ftpUser)
+        etFtpPass = Ui.edit(this, "Contraseña FTP (opcional)", Engine.ftpPass)
+        ftpRow3.addView(etFtpUser, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        ftpRow3.addView(etFtpPass, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(ftpRow3)
+        etFtpExtraPath = Ui.edit(this, "Ruta extra a leer (opcional, ej. /etc/jffs2/yi_cfg.ini)", Engine.ftpExtraPath)
+        Ui.fieldRow(this, card, "RUTA FTP EXTRA", etFtpExtraPath)
+
+        card.addView(Ui.divider(this))
         etPort = Ui.edit(this, "Puerto API (8080)", Engine.apiPortPref.toString(), numeric = true)
         Ui.fieldRow(this, card, "PUERTO DE LA API LOCAL", etPort)
 
         val cbRow = Ui.row(this)
         cbConnectAp = CheckBox(this)
-        cbConnectAp.text = "Conectar a la WiFi de la cámara"
+        cbConnectAp.text = "Conectar a la WiFi indicada"
         cbConnectAp.textSize = 12f
         cbConnectAp.setTextColor(Palette.INK)
         cbConnectAp.isChecked = Engine.autoConnectAp
@@ -324,7 +409,7 @@ class MainActivity : Activity() {
         cbReconnect.textSize = 12f
         cbReconnect.setTextColor(Palette.INK)
         cbReconnect.isChecked = Engine.autoReconnect
-        cbRow.addView(cbConnectAp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f))
+        cbRow.addView(cbConnectAp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         cbRow.addView(cbReconnect, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         card.addView(cbRow)
 
@@ -528,6 +613,79 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildBridgeCard(content: LinearLayout) {
+        val card = Ui.card(this)
+        content.addView(card)
+        card.addView(Ui.title(this, "Puente WiFi multi-cámara"))
+        card.addView(
+            Ui.label(
+                this,
+                "Conecta el móvil al AP de una cámara (CAM_…), autentica, envía las credenciales de tu WiFi de casa por TNP 0x1400 (o TCP 6000 ap_bind como alternativa), vuelve a tu WiFi y guarda la cámara en la lista. Repite con cada cámara: la app sirve de puente para enlazarlas todas a tu router."
+            )
+        )
+        etHomeSsid = Ui.edit(this, "SSID de tu WiFi de casa (sin espacios recomendado)", Engine.homeSsid)
+        Ui.fieldRow(this, card, "WiFi DE CASA (SSID)", etHomeSsid)
+        etHomePass = Ui.edit(this, "Contraseña de tu WiFi de casa", Engine.homePassword)
+        Ui.fieldRow(this, card, "CONTRASEÑA DEL WiFi DE CASA", etHomePass)
+        etBindKey = Ui.edit(this, "Bind key (opcional; se intenta leer por FTP)", Engine.bindKey)
+        Ui.fieldRow(this, card, "BIND KEY (OPCIONAL, PARA TCP 6000)", etBindKey)
+        cbReturnHome = CheckBox(this)
+        cbReturnHome.text = "Tras vincular, volver al WiFi de casa y buscar la cámara"
+        cbReturnHome.textSize = 12f
+        cbReturnHome.setTextColor(Palette.INK)
+        cbReturnHome.isChecked = Engine.returnHomeAfterProvision
+        card.addView(cbReturnHome)
+
+        val row = Ui.row(this)
+        btnBridge = Ui.rowButton(this, "Vincular esta cámara a mi WiFi", primary = true, weight = 2f)
+        btnScanCams = Ui.rowButton(this, "Buscar cámaras en mi WiFi", weight = 1.2f)
+        row.addView(btnBridge)
+        row.addView(btnScanCams)
+        card.addView(row)
+
+        tvBridgeStatus = Ui.label(this, "Sin cámaras vinculadas todavía.", 12f, Palette.MUTED)
+        tvBridgeStatus.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 4))
+        card.addView(tvBridgeStatus)
+
+        val listTitle = Ui.label(this, "CÁMARAS VINCULADAS", 11f, Palette.MUTED)
+        listTitle.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 2))
+        card.addView(listTitle)
+        bridgeList = LinearLayout(this)
+        bridgeList.orientation = LinearLayout.VERTICAL
+        card.addView(bridgeList)
+
+        btnBridge.setOnClickListener {
+            saveFields()
+            hideKeyboard()
+            val homeSsidText = etHomeSsid.text.toString()
+            val homePassText = etHomePass.text.toString()
+            val bindKeyText = etBindKey.text.toString()
+            val returnHome = cbReturnHome.isChecked
+            tvBridgeStatus.text = "Vinculando cámara: conectando al AP y enviando WiFi…"
+            runAsync {
+                val result = Engine.provisionCurrentCamera(homeSsidText, homePassText, bindKeyText, returnHome)
+                runOnUiThread {
+                    tvBridgeStatus.text = result.message
+                    refreshBridgeList(force = true)
+                    toast(if (result.ok) "Cámara vinculada" else "No se pudo vincular")
+                }
+            }
+        }
+        btnScanCams.setOnClickListener {
+            saveFields()
+            hideKeyboard()
+            tvBridgeStatus.text = "Buscando cámaras en la WiFi actual…"
+            runAsync {
+                val result = Engine.scanLinkedCameras()
+                runOnUiThread {
+                    tvBridgeStatus.text = result.note
+                    refreshBridgeList(force = true)
+                    toast(result.note)
+                }
+            }
+        }
+    }
+
     private fun buildApiCard(content: LinearLayout) {
         val card = Ui.card(this)
         content.addView(card)
@@ -619,6 +777,24 @@ class MainActivity : Activity() {
         tvDiag.setLineSpacing(0f, 1.2f)
         tvDiag.setTextIsSelectable(true)
         card.addView(tvDiag)
+
+        val diagRow = Ui.row(this)
+        btnDiag = Ui.rowButton(this, "Probar diagnóstico de red (TCP/UDP/FTP/TCP6000)", weight = 1f)
+        diagRow.addView(btnDiag)
+        card.addView(diagRow)
+        tvSteps = Ui.label(this, "Pasos de la última conexión: —", 11f, Palette.INK)
+        tvSteps.setLineSpacing(0f, 1.15f)
+        tvSteps.setTypeface(Typeface.MONOSPACE)
+        tvSteps.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6))
+        card.addView(tvSteps)
+        btnDiag.setOnClickListener {
+            saveFields()
+            tvSteps.text = "Ejecutando diagnóstico de red…"
+            runAsync {
+                val text = Engine.runNetworkDiagnostics()
+                runOnUiThread { toast("Diagnóstico terminado (ver registro)") }
+            }
+        }
         card.addView(Ui.divider(this))
 
         val head = LinearLayout(this)
@@ -760,8 +936,66 @@ class MainActivity : Activity() {
         if (now - lastDiagAt > 1000) {
             lastDiagAt = now
             refreshDiagnostics()
+            refreshBridgeList(false)
         }
         refreshLogs()
+    }
+
+    private fun refreshBridgeList(force: Boolean) {
+        val list = CameraStore.load(this)
+        val sig = list.joinToString("|") { "${it.id}:${it.name}:${it.status}:${it.ip}:${it.active}:${it.homeSsid}" }
+        if (!force && sig == bridgeListSignature) return
+        bridgeListSignature = sig
+        bridgeList.removeAllViews()
+        if (list.isEmpty()) {
+            tvBridgeStatus.text = Engine.provisionStatus.ifBlank { "Sin cámaras vinculadas todavía. Conecta el AP de una cámara y pulsa «Vincular esta cámara a mi WiFi»." }
+            return
+        }
+        tvBridgeStatus.text = Engine.provisionStatus.ifBlank { "${list.size} cámara(s) enlazada(s). Pulsa «Usar» para conectar una." }
+        for (cam in list) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6))
+            val tv = TextView(this)
+            tv.textSize = 12f
+            tv.setTextColor(Palette.INK)
+            tv.text = (if (cam.active) "● " else "○ ") + cam.name + "\n" +
+                (cam.uidText.ifBlank { cam.uidHex.take(16) }) + " · " + cam.ip.ifBlank { "?" } + ":" + cam.port +
+                "\n" + cam.status + (if (cam.homeSsid.isNotBlank()) " · WiFi casa: ${cam.homeSsid}" else "")
+            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            lp.rightMargin = Ui.dp(this, 6)
+            row.addView(tv, lp)
+            val btnUse = Ui.button(this, "Usar", primary = true, small = true)
+            btnUse.setOnClickListener {
+                etIp.setText(cam.ip.ifBlank { "192.168.10.1" })
+                val home = cam.homeSsid.ifBlank { etHomeSsid.text.toString() }
+                etSsid.setText(home)
+                etApPass.setText(etHomePass.text.toString())
+                etManualKey.setText(cam.p2pKey)
+                etKey.setText(cam.p2pKey)
+                cbConnectAp.isChecked = home.isNotBlank()
+                saveFields()
+                toast("Conectando a ${cam.name}…")
+                if (!hasLocationPermission()) requestLocationPermission(false) else continueConnectAfterPermission()
+            }
+            row.addView(btnUse)
+            val btnDel = Ui.button(this, "Quitar", small = true)
+            btnDel.setOnClickListener {
+                AlertDialog.Builder(this)
+                    .setTitle("Quitar cámara")
+                    .setMessage("¿Quitar «${cam.name}» de la lista de cámaras vinculadas? No cambia nada en la cámara.")
+                    .setPositiveButton("Quitar") { _, _ ->
+                        CameraStore.remove(this, cam.id)
+                        bridgeListSignature = ""
+                        refreshBridgeList(true)
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            }
+            row.addView(btnDel)
+            bridgeList.addView(row)
+        }
     }
 
     private fun refreshApiKeyText() {
@@ -778,6 +1012,7 @@ class MainActivity : Activity() {
     private fun refreshDiagnostics() {
         val ci = Engine.cameraInfo
         val sb = StringBuilder()
+        sb.append("Android API ").append(Build.VERSION.SDK_INT).append(" · ").append(Build.MODEL).append('\n')
         sb.append("Estado: ").append(Engine.state.name).append(" — ").append(Engine.stateMessage).append('\n')
         sb.append("Cámara: ").append(Engine.cameraIpFound.ifEmpty { Engine.cameraIp }).append(':').append(Engine.cameraPortFound).append('\n')
         sb.append("ID ").append(Engine.camDeviceId).append(" · SN ").append(Engine.camSerial).append(" · MAC ").append(Engine.camMac).append('\n')
@@ -791,8 +1026,14 @@ class MainActivity : Activity() {
                 .append(" · Seguimiento: ").append(if (ci.motionTracking) "Sí" else "No").append('\n')
         }
         sb.append("Clave: ").append(if (Engine.deviceKey.isNotBlank()) "${Engine.deviceKey.length} caracteres (guardada)" else "no obtenida")
-            .append(" · FTP: ").append(if (Engine.ftpKeyFound) "clave recuperada" else "sin clave").append('\n')
+            .append(" · FTP: ").append(if (Engine.ftpKeyFound) "clave recuperada" else "sin clave")
+            .append(" · TNP v").append(Engine.tnpVersionUsed).append('\n')
         if (Engine.recoveryP2pId.isNotBlank()) sb.append("p2pid: ").append(Engine.recoveryP2pId).append('\n')
+        if (Engine.previewDid.isNotBlank() || Engine.previewTnpUid.isNotBlank()) {
+            sb.append("TCP6000: did=").append(Engine.previewDid.ifEmpty { "—" })
+                .append(" · tnp_uid=").append(Engine.previewTnpUid.ifEmpty { "—" }).append('\n')
+        }
+        if (Engine.recoveryBindKey.isNotBlank()) sb.append("bind key recuperado por FTP: sí\n")
         sb.append("WiFi teléfono: ").append(WifiAssistant.currentSsid(this) ?: "—")
             .append(" · IP ").append(WifiAssistant.currentWifiIp(this) ?: "—").append('\n')
         sb.append("VPN: ").append(if (Engine.vpnDetected) "sí (socket enlazado a WiFi)" else "no")
@@ -800,6 +1041,21 @@ class MainActivity : Activity() {
         sb.append("API: ").append(if (Engine.apiPortActual > 0) "0.0.0.0:${Engine.apiPortActual}" else "detenida")
             .append(" · resolución: ").append(Engine.preferredResolution)
         tvDiag.text = sb.toString()
+
+        val stepText = StringBuilder()
+        val steps = Engine.diagSteps()
+        if (steps.isEmpty()) {
+            stepText.append("Pasos de la última conexión: —")
+        } else {
+            for (st in steps) {
+                stepText.append('[').append(st.status.name).append("] ").append(st.label).append(": ").append(st.detail).append('\n')
+            }
+            val cands = Engine.candidateLines()
+            if (cands.isNotEmpty()) {
+                stepText.append("Claves: ").append(cands.joinToString(" ; "))
+            }
+        }
+        tvSteps.text = stepText.toString()
     }
 
     private fun refreshLogs() {

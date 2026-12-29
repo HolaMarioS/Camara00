@@ -14,7 +14,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class PpppTransportTest {
-    private class FakeCamera(val dropFirstCommand: Boolean = false) {
+    private class FakeCamera(
+        val dropFirstCommand: Boolean = false,
+        val replyVersion: Int = 2,
+        val requireRawPunch: Boolean = false,
+        val rawPunch: ByteArray? = null
+    ) {
         val socket = DatagramSocket(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
         val port: Int get() = socket.localPort
         private val running = Thread.currentThread()
@@ -45,7 +50,9 @@ class PpppTransportTest {
                 client = dp.socketAddress as InetSocketAddress
                 val type = packet[1].toInt() and 0xFF
                 if (type == Tnp.TYPE_PUNCH) {
-                    send(Tnp.envelope(Tnp.TYPE_P2P_RDY, packet.copyOfRange(4, packet.size)))
+                    val payload = packet.copyOfRange(4, packet.size)
+                    val ok = if (requireRawPunch) rawPunch != null && payload.contentEquals(rawPunch) else payload.size >= 20
+                    if (ok) send(Tnp.envelope(Tnp.TYPE_P2P_RDY, payload.copyOfRange(0, minOf(20, payload.size))))
                 } else if (type == Tnp.TYPE_DRW) {
                     handleDrw(packet)
                 } else if (type == Tnp.TYPE_ALIVE) {
@@ -106,7 +113,7 @@ class PpppTransportTest {
             Tnp.putU16(body, 6, data.size)
             Tnp.putU32(body, 8, result)
             System.arraycopy(data, 0, body, 40, data.size)
-            val msg = Tnp.buildTnpMessage(Tnp.KIND_COMMAND, body)
+            val msg = Tnp.buildTnpMessage(Tnp.KIND_COMMAND, body, replyVersion)
             val half = msg.size / 2
             sendDrw(0, msg.copyOfRange(0, half))
             sendDrw(0, msg.copyOfRange(half, msg.size))
@@ -261,5 +268,56 @@ class PpppTransportTest {
             transport.close("fin", notify = false)
             fake.server.close()
         }
+    }
+
+    @Test
+    fun negotiatesOlderTnpHeaderVersion() {
+        val fake = FakeCamera(replyVersion = 1)
+        val disc = newClient(fake)
+        val transport = PpppTransport(disc.socket, disc.uid, disc.ip, disc.port) { }
+        try {
+            assertTrue(transport.open("abcdefghijklmno", 3000))
+            transport.setKey("abcdefghijklmno")
+            val fw = transport.execute(Tnp.CMD_FIRMWARE_REQ, ByteArray(0), Tnp.CMD_FIRMWARE_RESP, 3000)
+            assertEquals("6.0.24.10_TEST", String(fw!!.data, Charsets.US_ASCII))
+            assertEquals(1, transport.tnpVersion)
+            assertEquals(1, fw.version)
+        } finally {
+            transport.close("fin", notify = false)
+            fake.stop()
+        }
+    }
+
+    @Test
+    fun punchFallsBackToRawDiscoveryPayload() {
+        val uid = "TNPRAW01".toByteArray() + byteArrayOf(0, 0, 0, 7) + "RAWPAY".toByteArray() + ByteArray(3)
+        val raw = uid + "RAWEX".toByteArray()
+        val fake = FakeCamera(requireRawPunch = true, rawPunch = raw)
+        val socket = DatagramSocket(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+        val disc = DiscoveredSession(socket, uid, "127.0.0.1", fake.port, socket.localPort, rawPayload = raw)
+        val transport = PpppTransport(socket, uid, disc.ip, disc.port, { }, raw, ByteArray(0))
+        try {
+            assertTrue(transport.open("abcdefghijklmno", 5000))
+            transport.setKey("abcdefghijklmno")
+            val fw = transport.execute(Tnp.CMD_FIRMWARE_REQ, ByteArray(0), Tnp.CMD_FIRMWARE_RESP, 3000)
+            assertEquals("6.0.24.10_TEST", String(fw!!.data, Charsets.US_ASCII))
+        } finally {
+            transport.close("fin", notify = false)
+            fake.stop()
+        }
+    }
+
+    @Test
+    fun port6000Helpers() {
+        assertEquals(70, Port6000.XOR_MASK_FOR_TEST.length)
+        val json = Port6000.buildApBindJson("MiCasa", "clave123", "BIND")
+        assertTrue(json.contains("\"operator\":\"ap_bind\""))
+        assertTrue(json.contains("b=BIND&s="))
+        val preview = Port6000.parsePreview("{\"did\":\"A007N\",\"tnp_uid\":\"TNPABC-123456-XYZ\",\"state\":\"OK\",\"with_ptz\":\"1\"}")
+        assertEquals("A007N", preview.did)
+        assertEquals("TNPABC-123456-XYZ", preview.tnpUid)
+        assertEquals(true, preview.withPtz)
+        assertEquals("OK", preview.state)
+        assertTrue(Port6000.buildPreviewJson(123).contains("\"ap_preview\""))
     }
 }

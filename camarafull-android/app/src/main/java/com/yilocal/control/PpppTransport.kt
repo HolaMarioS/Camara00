@@ -1,7 +1,7 @@
 package com.yilocal.control
 
-import java.net.DatagramPacket
 import android.net.Network
+import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -17,7 +17,20 @@ class DiscoveredSession(
     val uid: ByteArray,
     val ip: String,
     val port: Int,
-    val localPort: Int
+    val localPort: Int,
+    val rawPayload: ByteArray = uid,
+    val rawPacket: ByteArray = ByteArray(0)
+) {
+    val uidHex: String get() = Tnp.hex(uid)
+    val uidText: String get() = Tnp.printable(uid)
+}
+
+data class DiscoveredCamera(
+    val uid: ByteArray,
+    val ip: String,
+    val port: Int,
+    val lastSeen: Long,
+    val rawPayload: ByteArray
 ) {
     val uidHex: String get() = Tnp.hex(uid)
     val uidText: String get() = Tnp.printable(uid)
@@ -26,39 +39,63 @@ class DiscoveredSession(
 object PpppDiscovery {
     private const val DISCOVERY_PORT = 32108
 
+    private fun openSocket(network: Network?, log: (String) -> Unit): DatagramSocket {
+        val socket = DatagramSocket(null)
+        socket.reuseAddress = true
+        socket.broadcast = true
+        try {
+            socket.receiveBufferSize = 4 * 1024 * 1024
+        } catch (_: Throwable) {
+        }
+        socket.bind(InetSocketAddress(0))
+        if (network != null) {
+            try {
+                network.bindSocket(socket)
+            } catch (e: Throwable) {
+                log("No se pudo enlazar el socket a la red WiFi: ${e.message}")
+            }
+        }
+        socket.soTimeout = 120
+        return socket
+    }
+
+    private fun targets(cameraIp: String?): LinkedHashSet<String> {
+        val targets = LinkedHashSet<String>()
+        targets.add("255.255.255.255")
+        if (!cameraIp.isNullOrBlank()) targets.add(cameraIp.trim())
+        for (addr in localBroadcasts()) targets.add(addr)
+        return targets
+    }
+
+    private fun parsePunch(buf: ByteArray, len: Int): Pair<ByteArray, ByteArray>? {
+        if (len < 24) return null
+        if ((buf[0].toInt() and 0xFF) != Tnp.PPPP_MAGIC || (buf[1].toInt() and 0xFF) != Tnp.TYPE_PUNCH) return null
+        val size = Tnp.getU16(buf, 2)
+        if (size != len - 4 || size < 20) return null
+        val packet = buf.copyOf(len)
+        val payload = buf.copyOfRange(4, 4 + size)
+        return payload.copyOfRange(0, 20) to payload
+    }
+
     fun find(
         cameraIp: String?,
         network: Network?,
         timeoutMs: Long,
         log: (String) -> Unit
     ): DiscoveredSession? {
-        val socket = DatagramSocket(null)
+        val socket = try {
+            openSocket(network, log)
+        } catch (e: Throwable) {
+            log("No se pudo abrir UDP para descubrimiento: ${e.message}")
+            return null
+        }
         try {
-            socket.reuseAddress = true
-            socket.broadcast = true
-            try {
-                socket.receiveBufferSize = 4 * 1024 * 1024
-            } catch (_: Throwable) {
-            }
-            socket.bind(InetSocketAddress(0))
-            if (network != null) {
-                try {
-                    network.bindSocket(socket)
-                } catch (e: Throwable) {
-                    log("No se pudo enlazar el socket a la WiFi de la cámara: ${e.message}")
-                }
-            }
-            socket.soTimeout = 120
-            val targets = LinkedHashSet<String>()
-            targets.add("255.255.255.255")
-            if (!cameraIp.isNullOrBlank()) targets.add(cameraIp.trim())
-            for (addr in localBroadcasts()) targets.add(addr)
+            val targets = targets(cameraIp)
             log("Buscando cámara PPPP en UDP 32108 (" + targets.joinToString(", ") + ")")
-
             val deadline = System.currentTimeMillis() + timeoutMs
             var lastSend = 0L
             val search = Tnp.lanSearch()
-            val buf = ByteArray(2048)
+            val buf = ByteArray(4096)
             while (System.currentTimeMillis() < deadline) {
                 val now = System.currentTimeMillis()
                 if (now - lastSend >= 600) {
@@ -77,27 +114,91 @@ object PpppDiscovery {
                 } catch (_: SocketTimeoutException) {
                     continue
                 }
-                val len = dp.length
-                if (len < 24) continue
-                if ((buf[0].toInt() and 0xFF) != Tnp.PPPP_MAGIC || (buf[1].toInt() and 0xFF) != Tnp.TYPE_PUNCH) continue
-                val size = Tnp.getU16(buf, 2)
-                if (size != len - 4 || size < 20) continue
-                val uid = buf.copyOfRange(4, 24)
+                val parsed = parsePunch(buf, dp.length) ?: continue
                 val ip = dp.address.hostAddress ?: continue
-                val port = dp.port
                 if (!isPrivateV4(ip)) continue
-                val session = DiscoveredSession(socket, uid, ip, port, socket.localPort)
-                log("Respuesta de cámara: IP=$ip puerto=$port UID=${Tnp.printable(uid)} (${Tnp.hex(uid)})")
+                val session = DiscoveredSession(
+                    socket, parsed.first, ip, dp.port, socket.localPort,
+                    rawPayload = parsed.second, rawPacket = buf.copyOf(dp.length)
+                )
+                log("Respuesta de cámara: IP=$ip puerto=${dp.port} UID=${Tnp.printable(parsed.first)} (${Tnp.hex(parsed.first)})")
                 return session
             }
             log("Sin respuesta al descubrimiento PPPP (32108).")
-            try { socket.close() } catch (_: Throwable) {}
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
             return null
         } catch (e: Throwable) {
             log("Descubrimiento PPPP falló: ${e.message}")
-            try { socket.close() } catch (_: Throwable) {}
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
             return null
         }
+    }
+
+    /** Finds every camera that answers LanSearch on this network (used by the multi-camera bridge). */
+    fun findAll(
+        cameraIp: String?,
+        network: Network?,
+        timeoutMs: Long,
+        log: (String) -> Unit
+    ): List<DiscoveredCamera> {
+        val found = LinkedHashMap<String, DiscoveredCamera>()
+        val socket = try {
+            openSocket(network, log)
+        } catch (e: Throwable) {
+            log("No se pudo abrir UDP para escaneo: ${e.message}")
+            return emptyList()
+        }
+        try {
+            val targets = targets(cameraIp)
+            log("Escaneando cámaras PPPP en UDP 32108 (" + timeoutMs / 1000 + " s)…")
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var lastSend = 0L
+            val search = Tnp.lanSearch()
+            val buf = ByteArray(4096)
+            while (System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                if (now - lastSend >= 700) {
+                    lastSend = now
+                    for (t in targets) {
+                        try {
+                            val addr = InetAddress.getByName(t)
+                            socket.send(DatagramPacket(search, search.size, addr, DISCOVERY_PORT))
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                val dp = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(dp)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                }
+                val parsed = parsePunch(buf, dp.length) ?: continue
+                val ip = dp.address.hostAddress ?: continue
+                if (!isPrivateV4(ip)) continue
+                val uid = parsed.first
+                val rec = DiscoveredCamera(uid, ip, dp.port, System.currentTimeMillis(), parsed.second)
+                val key = rec.uidHex + "@" + ip
+                if (!found.containsKey(key)) {
+                    found[key] = rec
+                    log("Cámara encontrada: $ip:${dp.port} UID=${Tnp.printable(uid)}")
+                }
+            }
+        } catch (e: Throwable) {
+            log("Escaneo PPPP falló: ${e.message}")
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
+        }
+        return found.values.toList()
     }
 
     private fun localBroadcasts(): List<String> {
@@ -136,8 +237,18 @@ class PpppTransport(
     val uid: ByteArray,
     val cameraIp: String,
     val cameraPort: Int,
-    private val log: (String) -> Unit
+    private val log: (String) -> Unit,
+    private val rawPunchPayload: ByteArray = uid,
+    private val rawDiscoveryPacket: ByteArray = ByteArray(0)
 ) {
+    constructor(
+        socket: DatagramSocket,
+        uid: ByteArray,
+        cameraIp: String,
+        cameraPort: Int,
+        log: (String) -> Unit
+    ) : this(socket, uid, cameraIp, cameraPort, log, uid, ByteArray(0))
+
     private data class Waiter(val expected: Int?, val queue: LinkedBlockingQueue<Any>)
     private data class Unacked(var packet: ByteArray, var sentAt: Long, var attempts: Int)
 
@@ -149,11 +260,19 @@ class PpppTransport(
     private val waiters = HashMap<Int, Waiter>()
     private val unacked = HashMap<Long, Unacked>()
     private val outgoingSeq = IntArray(8)
-    private val noncePrefix = Tnp.randomNonce("", 7).ifEmpty { Tnp.randomAlnum(7) }
+    private var noncePrefix = Tnp.randomNonce("", 7)
     private var commandNumber = 0
     private var lastReceived = 0L
     private var lastSent = 0L
     private var recvThread: Thread? = null
+    private var peerAddress: InetAddress? = null
+    private var peerPort: Int = cameraPort
+    @Volatile
+    var tnpVersion: Int = Tnp.TNP_VERSION
+        private set
+    /** False while the camera is in AP/factory mode (it sends frames unencrypted then). */
+    @Volatile
+    var decryptMedia: Boolean = true
     @Volatile
     var key: String = ""
         private set
@@ -168,21 +287,39 @@ class PpppTransport(
         this.key = key
     }
 
-    /** Sends PunchPkt and waits for P2pRdy; then starts the receive loop. */
-    fun open(key: String, timeoutMs: Long = 4000, onReady: (() -> Unit)? = null): Boolean {
+    /** Sends PunchPkt (with fallbacks) and waits for P2pRdy; then starts the receive loop. */
+    fun open(key: String, timeoutMs: Long = 5000, onReady: (() -> Unit)? = null): Boolean {
         this.key = key
-        val peer = InetSocketAddress(InetAddress.getByName(cameraIp), cameraPort)
-        val punch = Tnp.punch(uid)
-        val buf = ByteArray(2048)
+        val addr = InetAddress.getByName(cameraIp)
+        peerAddress = addr
+        peerPort = cameraPort
+        val variants = ArrayList<ByteArray>()
+        variants.add(Tnp.punch(uid))
+        if (!rawPunchPayload.contentEquals(uid) && rawPunchPayload.size >= 20) {
+            variants.add(Tnp.punch(rawPunchPayload))
+        }
+        if (rawDiscoveryPacket.size >= 4) {
+            // Echoing the exact camera packet is what some PPPP clients do on the LAN.
+            variants.add(rawDiscoveryPacket)
+        }
+        val buf = ByteArray(4096)
         val deadline = System.currentTimeMillis() + timeoutMs
         var last = 0L
         try {
             socket.soTimeout = 120
             while (System.currentTimeMillis() < deadline) {
                 val now = System.currentTimeMillis()
+                val elapsed = now - (deadline - timeoutMs)
+                val variant = when {
+                    elapsed < 1300 || variants.size == 1 -> 0
+                    elapsed < 2600 && variants.size > 1 -> 1
+                    variants.size > 2 -> 2
+                    else -> variants.size - 1
+                }
                 if (now - last >= 400) {
                     last = now
-                    socket.send(DatagramPacket(punch, punch.size, peer))
+                    val packet = variants[variant]
+                    socket.send(DatagramPacket(packet, packet.size, addr, cameraPort))
                 }
                 val dp = DatagramPacket(buf, buf.size)
                 try {
@@ -190,20 +327,17 @@ class PpppTransport(
                 } catch (_: SocketTimeoutException) {
                     continue
                 }
+                if (dp.port != cameraPort || dp.address != addr) continue
                 val len = dp.length
                 if (len >= 4 && (buf[0].toInt() and 0xFF) == Tnp.PPPP_MAGIC) {
                     val type = buf[1].toInt() and 0xFF
                     if (type == Tnp.TYPE_P2P_RDY) {
-                        try {
-                            socket.connect(peer)
-                        } catch (_: Throwable) {
-                        }
                         socket.soTimeout = 150
                         lastReceived = System.currentTimeMillis()
                         lastSent = lastReceived
                         connected.set(true)
                         running.set(true)
-                        recvThread = Thread({ receiveLoop() }, "PpppRecv").also { it.start() }
+                        recvThread = Thread({ receiveLoop() }, "PpppRecv").apply { isDaemon = true; start() }
                         log("Sesión PPPP lista con ${cameraIp}:${cameraPort}")
                         onReady?.invoke()
                         return true
@@ -225,7 +359,7 @@ class PpppTransport(
         connected.set(false)
         if (wasRunning) {
             try {
-                if (!socket.isClosed) socket.send(DatagramPacket(Tnp.close(), 4))
+                if (!socket.isClosed) sendRaw(Tnp.close())
             } catch (_: Throwable) {
             }
         }
@@ -267,6 +401,10 @@ class PpppTransport(
                         close("Conexión UDP cerrada: ${e.message}")
                     }
                     return
+                }
+                val expectedAddr = peerAddress
+                if (expectedAddr != null && (dp.address != expectedAddr || dp.port != peerPort)) {
+                    continue
                 }
                 if (dp.length < 4) continue
                 val magic = buf[0].toInt() and 0xFF
@@ -334,24 +472,25 @@ class PpppTransport(
     private fun handleMessage(channel: Int, msg: TnpMessage) {
         when (msg.kind) {
             Tnp.KIND_COMMAND -> {
-                val reply = Tnp.parseCommandReply(msg.body, msg.ability) ?: return
+                val reply = Tnp.parseCommandReply(msg.body, msg.ability, msg.version) ?: return
                 onCommandReply?.invoke(reply)
                 val waiter: Waiter?
                 synchronized(waiterLock) { waiter = waiters[reply.number] }
                 if (waiter != null) {
-                    if (waiter.expected == null || waiter.expected == reply.command || reply.result != 0) {
+                    val exp = waiter.expected
+                    if (exp == null || exp == ANY_RESPONSE || exp == reply.command || reply.result != 0) {
                         waiter.queue.offer(reply)
                     }
                 }
             }
             Tnp.KIND_VIDEO -> {
                 if (channel in 2..7) {
-                    val frame = Tnp.parseVideoFrame(msg.body, channel, key)
+                    val frame = Tnp.parseVideoFrame(msg.body, channel, key, decryptMedia)
                     if (frame != null) onVideo?.invoke(frame)
                 }
             }
             Tnp.KIND_AUDIO -> {
-                // Audio is intentionally not decoded in v1.0. The frame is still acknowledged by DRW ACK.
+                // Audio is intentionally not decoded in v1.x. Frames are still acknowledged.
             }
         }
     }
@@ -385,8 +524,9 @@ class PpppTransport(
     private fun sendRaw(packet: ByteArray) {
         synchronized(sendLock) {
             if (socket.isClosed) return
+            val addr = peerAddress ?: return
             try {
-                socket.send(DatagramPacket(packet, packet.size))
+                socket.send(DatagramPacket(packet, packet.size, addr, peerPort))
                 lastSent = System.currentTimeMillis()
             } catch (e: Throwable) {
                 if (running.get()) log("Error enviando UDP: ${e.message}")
@@ -408,6 +548,11 @@ class PpppTransport(
 
     private fun keyOf(channel: Int, seq: Int): Long = (channel.toLong() shl 16) or (seq.toLong() and 0xFFFFL)
 
+    companion object {
+        /** Pass as expectedResponse to accept a reply of any command type (same command number). */
+        const val ANY_RESPONSE = -1
+    }
+
     /** Sends an authenticated TNP IO control command and waits for its matching reply if expected. */
     @Throws(Exception::class)
     fun execute(
@@ -418,45 +563,67 @@ class PpppTransport(
     ): CommandReply? {
         if (!isRunning()) throw ProtocolException("La cámara no está conectada.")
         if (key.isEmpty()) throw AuthenticationException(1, "Falta la clave del dispositivo.")
-        val number: Int
-        val waiter: Waiter?
-        synchronized(waiterLock) {
-            commandNumber = (commandNumber + 1) and 0xFFFF
-            number = commandNumber
-            waiter = if (expectedResponse != null) {
-                Waiter(expectedResponse, LinkedBlockingQueue<Any>(1)).also { waiters[number] = it }
-            } else null
-        }
-        val nonce = Tnp.randomNonce(noncePrefix, 15)
-        val body = Tnp.buildCommandBody(command, number, key, nonce, data)
-        val message = Tnp.buildTnpMessage(Tnp.KIND_COMMAND, body, Tnp.TNP_VERSION)
-        sendDrw(0, message, reliable = true)
-        if (waiter == null) return null
-        try {
-            val result = waiter.queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
-                ?: throw CameraTimeoutException("Tiempo de espera agotado para el comando 0x%04x".format(command))
-            if (result is Throwable) throw result
-            val reply = result as CommandReply
-            if (reply.result != 0) {
-                throw AuthenticationException(reply.result, authMessage(reply.result))
+        var attempt = 0
+        while (true) {
+            val number: Int
+            val waiter: Waiter?
+            synchronized(waiterLock) {
+                commandNumber = (commandNumber + 1) and 0xFFFF
+                number = commandNumber
+                waiter = if (expectedResponse != null) {
+                    Waiter(expectedResponse, LinkedBlockingQueue<Any>(1)).also { waiters[number] = it }
+                } else null
             }
-            if (reply.ability == 1) throw UnsupportedCommandException(command)
-            return reply
-        } finally {
-            synchronized(waiterLock) { waiters.remove(number) }
+            val nonce = Tnp.randomNonce(noncePrefix, 15)
+            val body = Tnp.buildCommandBody(command, number, key, nonce, data)
+            val message = Tnp.buildTnpMessage(Tnp.KIND_COMMAND, body, tnpVersion)
+            sendDrw(0, message, reliable = true)
+            if (waiter == null) return null
+            try {
+                val result = waiter.queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+                    ?: throw CameraTimeoutException("Tiempo de espera agotado para el comando 0x%04x".format(command))
+                if (result is Throwable) throw result
+                val reply = result as CommandReply
+
+                // TNP header version negotiation: older firmware replies with version 1.
+                if (reply.version != tnpVersion && reply.version in 1..3 && attempt < 1) {
+                    log("La cámara usa cabecera TNP v${reply.version}; reintentando comando.")
+                    tnpVersion = reply.version
+                    attempt++
+                    continue
+                }
+                if (reply.result == 5 && tnpVersion != 1 && attempt < 1) {
+                    log("La cámara rechazó la versión TNP $tnpVersion; probando v1.")
+                    tnpVersion = 1
+                    attempt++
+                    continue
+                }
+                if (reply.result == 3 && attempt < 1) {
+                    log("Nonce rechazado por la cámara; reintentando con nonce nuevo.")
+                    attempt++
+                    continue
+                }
+                if (reply.result != 0) {
+                    throw AuthenticationException(reply.result, authMessage(reply.result))
+                }
+                if (reply.ability == 1) throw UnsupportedCommandException(command)
+                return reply
+            } finally {
+                synchronized(waiterLock) { waiters.remove(number) }
+            }
         }
     }
 
     private fun authMessage(result: Int): String = when (result) {
         1 -> "Clave del dispositivo rechazada (resultado 1)."
         2 -> "Clave del dispositivo incorrecta (resultado 2)."
-        3 -> "Nonce rechazado; reintentando."
-        4 -> "Sesión nonce no coincide; se usa un nonce nuevo."
-        5 -> "Versión de autenticación no soportada."
+        3 -> "Nonce rechazado (resultado 3)."
+        4 -> "Prefijo de sesión nonce no coincide (resultado 4); se necesita una sesión PPPP nueva."
+        5 -> "Versión de autenticación/TNP no soportada (resultado 5)."
         else -> "Autenticación rechazada por la cámara (resultado $result)."
     }
 
-    /** Sends a command with no expected reply; used for PTZ stop and restart. */
+    /** Sends a command with no expected reply; used for PTZ stop, LED and restart. */
     fun executeNoWait(command: Int, data: ByteArray = ByteArray(0)) {
         if (!isRunning()) throw ProtocolException("La cámara no está conectada.")
         val number: Int
@@ -466,7 +633,7 @@ class PpppTransport(
         }
         val nonce = Tnp.randomNonce(noncePrefix, 15)
         val body = Tnp.buildCommandBody(command, number, key, nonce, data)
-        val message = Tnp.buildTnpMessage(Tnp.KIND_COMMAND, body, Tnp.TNP_VERSION)
+        val message = Tnp.buildTnpMessage(Tnp.KIND_COMMAND, body, tnpVersion)
         sendDrw(0, message, reliable = true)
     }
 }
