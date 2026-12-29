@@ -1,0 +1,12 @@
+# Android/Gradle
+camarafull-android/build/
+camarafull-android/app/build/
+camarafull-android/.gradle/
+camarafull-android/local.properties
+*.iml
+.idea/
+# Claves de firma (no subir)
+*.jks
+*.keystore
+# APKs intermedios
+camarafull-android/build-dist/
