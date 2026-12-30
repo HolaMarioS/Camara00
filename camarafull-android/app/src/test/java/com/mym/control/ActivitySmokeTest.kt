@@ -13,7 +13,7 @@ import org.robolectric.annotation.Config
 class ActivitySmokeTest {
     @Test
     fun mainActivityStartsAndDestroys() {
-        LicenseManager.activate(RuntimeEnvironment.getApplication(), "Mario_Ingeniero", "StarmariO88.@")
+        LicenseManager.activateForTest(RuntimeEnvironment.getApplication())
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         assertNotNull(activity)

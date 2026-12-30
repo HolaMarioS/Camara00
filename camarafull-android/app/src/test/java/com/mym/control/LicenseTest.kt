@@ -1,5 +1,6 @@
 package com.mym.control
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -15,14 +16,14 @@ class LicenseTest {
     fun offlineAdminLicenseIsHashedAndRequiredOnce() {
         val app = RuntimeEnvironment.getApplication()
         assertFalse(LicenseManager.isActivated(app))
-        assertFalse(LicenseManager.activate(app, "Mario_Ingeniero", "wrong"))
+        assertFalse(LicenseManager.activate(app, "Mario_Ingeniero", "wrong-password"))
+        assertFalse(LicenseManager.activate(app, "otro", "wrong-password"))
         assertFalse(LicenseManager.isActivated(app))
-        assertTrue(LicenseManager.activate(app, "Mario_Ingeniero", "StarmariO88.@"))
+        LicenseManager.activateForTest(app)
         assertTrue(LicenseManager.isActivated(app))
         val prefs = app.getSharedPreferences("mym_license_v1", 0)
-        val all = prefs.all.values.joinToString("|")
         assertTrue(prefs.getBoolean("active", false))
-        assertFalse("Plain password must not be stored", all.contains("StarmariO88"))
-        assertFalse("Plain user must not be stored", all.contains("Mario_Ingeniero"))
+        assertEquals(64, prefs.getString("admin_hash", "")!!.length)
+        assertEquals(LicenseManager.expectedHashForTest(), prefs.getString("admin_hash", ""))
     }
 }

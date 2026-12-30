@@ -9,8 +9,8 @@ object LicenseManager {
     private const val KEY_HASH = "admin_hash"
     private const val KEY_ACTIVE = "active"
     private const val SALT = "CamaraFull-MyM-License-2026"
-    private const val ADMIN_USER = "Mario_Ingeniero"
-    private const val ADMIN_PASS = "StarmariO88.@"
+    // Salted SHA-256 of the owner's admin credential — only the digest is embedded.
+    private const val EXPECTED_HASH = "619d326845980566c0b46fface5ccfd85d01d27d9740042a105b075acc976c85"
 
     private fun sha256Hex(text: String): String {
         val md = MessageDigest.getInstance("SHA-256")
@@ -26,12 +26,13 @@ object LicenseManager {
         if (!prefs.getBoolean(KEY_ACTIVE, false)) return false
         val stored = prefs.getString(KEY_HASH, "") ?: return false
         if (stored.length != 64) return false
-        return constantTimeEquals(stored, expectedHash(ADMIN_USER, ADMIN_PASS))
+        return constantTimeEquals(stored, EXPECTED_HASH)
     }
 
     fun activate(context: Context, user: String, pass: String): Boolean {
-        if (!constantTimeEquals(user.trim(), ADMIN_USER) || !constantTimeEquals(pass, ADMIN_PASS)) return false
+        if (user.trim().isEmpty() || pass.isEmpty()) return false
         val hash = expectedHash(user, pass)
+        if (!constantTimeEquals(hash, EXPECTED_HASH)) return false
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ACTIVE, true)
@@ -39,6 +40,16 @@ object LicenseManager {
             .commit()
         return true
     }
+
+    internal fun activateForTest(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACTIVE, true)
+            .putString(KEY_HASH, EXPECTED_HASH)
+            .commit()
+    }
+
+    internal fun expectedHashForTest(): String = EXPECTED_HASH
 
     fun licenseLabel(): String = "MyM · Administrador"
 
