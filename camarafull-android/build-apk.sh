@@ -36,15 +36,15 @@ mkdir -p build-dist
 
 # Main APK: Android 7+ (minSdk 24, target 30)
 "$GRADLE" --no-daemon testDebugUnitTest assembleRelease
-sign_release app/build/outputs/apk/release/app-release.apk build-dist/CamaraFull-1.1.0.apk
+sign_release app/build/outputs/apk/release/app-release.apk build-dist/CamaraFull-2.0.0.apk
 
 # Compatibility APK: minSdk 23 for a Huawei P10 reporting API 23 / Android 6
 "$GRADLE" --no-daemon -PcompatApi23=true assembleRelease
-sign_release app/build/outputs/apk/release/app-release.apk build-dist/CamaraFull-1.1.0-compat-api23.apk
+sign_release app/build/outputs/apk/release/app-release.apk build-dist/CamaraFull-2.0.0-compat-api23.apk
 
 # Restore main build outputs for later debug/test runs
 "$GRADLE" --no-daemon assembleRelease >/dev/null
 
-cp build-dist/CamaraFull-1.1.0.apk ../CamaraFull-1.1.0.apk
-cp build-dist/CamaraFull-1.1.0-compat-api23.apk ../CamaraFull-1.1.0-compat-api23.apk
-echo "APKs listos: ../CamaraFull-1.1.0.apk y ../CamaraFull-1.1.0-compat-api23.apk"
+cp build-dist/CamaraFull-2.0.0.apk ../CamaraFull-2.0.0.apk
+cp build-dist/CamaraFull-2.0.0-compat-api23.apk ../CamaraFull-2.0.0-compat-api23.apk
+echo "APKs listos: ../CamaraFull-2.0.0.apk y ../CamaraFull-2.0.0-compat-api23.apk"

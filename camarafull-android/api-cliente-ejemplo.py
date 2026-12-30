@@ -52,6 +52,8 @@ class CamaraFullApi:
     def diagnostics(self): return self.json("GET", "/api/v1/diagnostics")
     def scan(self): return self.json("POST", "/api/v1/scan", {})
     def ptz(self, direction, ms=300): return self.json("POST", "/api/v1/ptz", {"direction": direction, "duration_ms": ms})
+    def ptz_start(self, direction): return self.json("POST", "/api/v1/ptz/start", {"direction": direction})
+    def ptz_stop(self): return self.json("POST", "/api/v1/ptz/stop", {})
     def light(self, mode): return self.json("POST", "/api/v1/light", {"mode": mode})
     def led(self, on): return self.json("POST", "/api/v1/led", {"on": bool(on)})
     def rotation(self, enabled): return self.json("POST", "/api/v1/rotation", {"enabled": bool(enabled)})
@@ -111,6 +113,8 @@ def main():
     s = sub.add_parser("snapshot"); s.add_argument("out")
     s = sub.add_parser("stream"); s.add_argument("fps", type=int, nargs="?", default=1); s.add_argument("out", nargs="?", default="stream.mjpeg")
     s = sub.add_parser("ptz"); s.add_argument("direction"); s.add_argument("ms", type=int, nargs="?", default=300)
+    s = sub.add_parser("ptz-start"); s.add_argument("direction")
+    sub.add_parser("ptz-stop")
     s = sub.add_parser("light"); s.add_argument("mode", choices=["ir", "color", "auto"])
     s = sub.add_parser("led"); s.add_argument("onoff", choices=["on", "off"])
     s = sub.add_parser("rotation"); s.add_argument("onoff", choices=["on", "off"])
@@ -130,6 +134,8 @@ def main():
     elif a.cmd == "snapshot": r = {"ok": True, "bytes": api.snapshot(a.out), "file": a.out}
     elif a.cmd == "stream": api.stream(a.fps, a.out); r = {"ok": True, "file": a.out}
     elif a.cmd == "ptz": r = api.ptz(a.direction, a.ms)
+    elif a.cmd == "ptz-start": r = api.ptz_start(a.direction)
+    elif a.cmd == "ptz-stop": r = api.ptz_stop()
     elif a.cmd == "light": r = api.light(a.mode)
     elif a.cmd == "led": r = api.led(a.onoff == "on")
     elif a.cmd == "rotation": r = api.rotation(a.onoff == "on")

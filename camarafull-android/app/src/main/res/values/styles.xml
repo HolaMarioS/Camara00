@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.YiLocal" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Theme.MyM" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:colorPrimary">#0B5C6B</item>
         <item name="android:colorPrimaryDark">#073B44</item>
         <item name="android:colorAccent">#0F8F83</item>

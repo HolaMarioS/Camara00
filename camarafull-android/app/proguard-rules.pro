@@ -1,1 +1,1 @@
--keep class com.yilocal.control.** { *; }
+-keep class com.mym.control.** { *; }

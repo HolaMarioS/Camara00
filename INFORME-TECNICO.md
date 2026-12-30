@@ -1,105 +1,87 @@
-# Informe técnico — CamaraFull 1.1.0
+# Informe técnico — CamaraFull 2.0.0 (MyM)
 
 ## 1. Resumen
 
-Se revisó y corrigió CamaraFull tras el fallo de instalación en el Huawei P10 (Android 7) y la imposibilidad de conectar la cámara. La versión 1.1.0 incluye:
+CamaraFull 2.0.0 corrige el fallo del puente WiFi que dejó la cámara sin AP tras el primer intento, añade recuperación/activación de WiFi por Bluetooth BLE, separa el visor en una pestaña propia con controles tipo juego, incorpora licencia offline de administrador, cambia el icono y renombra el interior a MyM (`com.mym.control`). El nombre visible sigue siendo **CamaraFull**.
 
-- Empaquetado y firma reforzados (v1 + v2, zipalign, sin META-INF sin firmar, icono redondo, `versionCode 110`).
-- **APK de compatibilidad con minSdk 23** además del principal minSdk 24, para cubrir el caso de que el teléfono informe API 23.
-- Correcciones de conexión: enlace de proceso a la WiFi, fallback de descubrimiento, `PunchPkt` con payload completo/eco, transporte sin `socket.connect()`, negociación TNP v1/v2, reintento de nonce, detección de modo AP sin cifrado de vídeo.
-- Más opciones de autenticación: clave P2P manual, user key, device key, contraseña de etiqueta, clave guardada por UID, FTP configurable con credenciales/rutas extra, `dev_key`.
-- **Puente WiFi multi-cámara:** vincula cada cámara al WiFi de casa mediante TNP `0x1400` o TCP 6000 `ap_bind`, vuelve al WiFi de casa, detecta la cámara y la guarda en una lista persistente.
-- Diagnóstico por pasos en pantalla y por API; probador de puertos TCP/UDP/FTP/TCP 6000.
+- `versionCode 200`, `versionName 2.0.0`; APK principal `minSdk 24` / `targetSdk 30`; compat `minSdk 23` / `targetSdk 30`.
+- Firma v1 + v2, zipalign, sin `META-INF` sin firmar. Iconos PNG (cuadrado, redondo, foreground adaptativo) desde `Icono.jpg`.
+- 21 pruebas automáticas en verde.
 
-Versión: `versionCode 110`, `versionName 1.1.0` (compat: `1.1.0-compat`). `applicationId` se mantiene en `com.yilocal.control`; nombre visible **CamaraFull**. `minSdk 24` / `targetSdk 30` en el principal.
+## 2. Causa del fallo del puente WiFi y corrección
 
-## 2. Instalación en Huawei P10 (causas y correcciones)
+En 1.1.0, al pulsar “Vincular” se enviaba el WiFi por TNP `0x1400` con dos variantes: primero texto `ssid\npass\nbind` y, si no llegaba respuesta en 5 s (o si la cámara cambiaba de red antes de responder), se enviaba una segunda variante con byte inicial `0x01`. El firmware interpreta el payload como texto; ese byte convertía el SSID en `\x01<ssid>`, la cámara no lograba asociarse al router y desactivaba su AP. Tras reiniciar quedaba sólo BLE.
 
-El APK 1.0.0 era válido (minSdk 24, v1+v2, PNG). Las causas reales más probables del fallo de instalación eran una o varias de estas:
+Correcciones en 2.0.0:
 
-1. **Conflicto de firma con una versión previa reparada/recompilada por el usuario.** Si existe `com.yilocal.control` firmado con otra clave, Android rechaza la actualización aunque el APK sea correcto. La 1.1.0 sube `versionCode` a 110 y documenta/incluye scripts que ejecutan `adb uninstall com.yilocal.control` antes de instalar.
-2. **El teléfono podría informar API 23 y no 24.** Se añade `CamaraFull-1.1.0-compat-api23.apk` con minSdk 23 y el mismo código.
-3. **Entradas `META-INF` de AGP sin cubrir por la firma v1.** Se eliminan antes de firmar y se vuelve a firmar con `apksigner --min-sdk-version 23 --v1-signing-enabled true --v2-signing-enabled true`. Verificado con `apksigner verify`: v1 y v2 válidas.
-4. **Instalador EMUI.** Se documenta el uso de `adb install -r -d`, borrar caché del instalador, desactivar verificación de apps y los errores típicos. Se incluyen `instalar-por-adb.sh` y `.bat`.
+1. **Validación previa del router**: antes de tocar la cámara, el móvil se conecta al SSID de casa con la contraseña indicada. Si falla o la red está en 5 GHz, se aborta sin enviar nada; el AP de la cámara queda intacto. También se comprueba la frecuencia (`WifiInfo.frequency`, 2.4 GHz) y se avisa de espacios en el SSID.
+2. **BLE como mecanismo principal**: se implementa el perfil oficial de la app YI IoT extraído del APK (`com.yunyi.smartcamera` 5.2.1):
+   - anuncio/scan: `0000A201-0000-1000-8000-00805F9B34FB`;
+   - servicio GATT: `0000AE00-…`; escritura `0000AE01-…`; notificación `0000AE02-…`; CCCD `2902`;
+   - JSON UTF-8: `{"type":"getInfo"}` y `{"ssid":"…","pwd":"…","encry":1|0}`;
+   - respuesta: `{"type":"wifi","state":"success"}`.
+   La app conecta GATT, negocia MTU 512, habilita notificación, envía getInfo y después el WiFi; sólo considera éxito si llega `state=success`.
+3. **TNP 0x1400 sólo como respaldo desactivado por defecto**: si el usuario marca la casilla experimental y BLE falla, se envía una sola vez el payload de texto; un timeout se interpreta como “puede estar cambiando de red” y **no se reenvía ninguna variante**. Se eliminó por completo el byte `0x01`.
+4. **Recuperación de cámaras BLE-only**: nueva tarjeta “Despertar WiFi por Bluetooth BLE”. Escanea el servicio `0000a201`, lista `CAM_…` con MAC/RSSI, valida el router y envía el JSON WiFi. Es el mismo camino que usa la app oficial para onboarding Bluetooth+WiFi.
+5. **Verificación posterior**: tras el envío se suelta el AP, se vuelve al WiFi de casa y se sondea UDP 32108 hasta 22–24 s para confirmar que la cámara aparece; se actualiza IP/UID/estado en la lista.
 
-Empaquetado final verificado: `aapt2 dump badging` → `package com.yilocal.control`, `versionCode 110`, `sdkVersion 24/23`, `targetSdkVersion 30`, `application-label CamaraFull`; DEX 037 (principal) y 035 (compat); sin librerías nativas.
+## 3. Visor separado y controles
 
-## 3. Correcciones de conexión
+La interfaz pasa a 4 pestañas: **Visor**, **Conexiones**, **Puente**, **API**.
 
-| Problema detectado en 1.0.0 | Corrección en 1.1.0 |
-|---|---|
-| `PpppTransport.open()` hacía `socket.connect(peer)` dentro de un `try/catch`; si fallaba en una red enlazada, `connected=true` pero `sendRaw` enviaba paquetes sin dirección → no salía nada | El transporte no usa `socket.connect()`: guarda `peerAddress/peerPort`, envía siempre con dirección explícita y filtra por IP/puerto de origen |
-| En Android 7 con datos móviles/VPN solo se enlazaba el socket; la difusión/descubrimiento podía salir por la red por defecto | `WifiAssistant.bindProcessToNetwork(network)` en API 23+; se restaura a `null` al desconectar |
-| Si el descubrimiento con socket enlazado fallaba, no había segundo intento | Reintento de `LanSearch` con socket sin enlazar usando la ruta por proceso |
-| Un solo formato de `PunchPkt` (20 bytes) | Secuencia de punch: UID de 20 bytes → payload completo recibido en `PunchPkt` → eco del paquete exacto de descubrimiento |
-| TNP siempre v2 | Negociación automática: si la respuesta trae versión 1, se cambia `tnpVersion`, se reenvía el comando. Si `result=5`, prueba v1. Si `result=3`, nonce nuevo y reintento |
-| `authResult=4` (sesión nonce no coincide) se trataba como clave incorrecta | Se detecta y se reabre una sesión PPPP nueva (nuevo descubrimiento/punch/nonce) antes de rendirse |
-| En modo AP/factory (`wifi_mode=1`) el firmware pone `factory_mode=1`: auth aceptada sin clave y `gUser.encrypt=0` (vídeo sin cifrar) | Se detecta SSID `CAM_…`/AP configurado y se marca `decryptMedia=false`; además heurística de NAL para no descifrar frames ya claros |
-| FTP con lista fija de rutas/credenciales | `FtpConfig`: host, puerto, usuario/contraseña propios, credenciales comunes, ruta extra, listado de `/etc/jffs2`; rutas añadidas `/data/yi_cfg.ini`, `/data/yi.conf`, `.bak`; parseo de `lastP2pPwd`, `p2pid`, `dev_id`, `bindkey`, `dev_key` |
-| Sin información de por qué fallaba | Pasos de diagnóstico con estado/detalle, claves candidatas enmascaradas y resultado, `ap_preview` TCP 6000, botón de diagnóstico de red y `/api/v1/diagnostics` |
-| Sin soporte de versión antigua de vídeo en canal único | Canales 2..7; keyframe por flags en 6/7 |
+- **Visor**: cámara activa con miniatura (snapshot JPEG bajo demanda cada ~2 s) y lista de cámaras vinculadas con Usar/Quitar. El visor no comparte pantalla con la configuración.
+- **Pantalla completa**: `SurfaceView` a pantalla completa + inmersión.
+  - Joystick izquierdo (`JoystickView`): zona muerta 24 %, 8 direcciones; al cambiar de dirección envía `0x4012` continuo; al soltar/centrar envía `0x4013`.
+  - Joystick derecho (`ZoomJoystickView`): zoom digital 1.0×–3.0× escalando el `SurfaceView` con recorte; doble toque reinicia.
+  - X superior derecha: detiene PTZ, cierra visor, restaura barras y vuelve a la lista.
+  - Foto: instantánea JPEG.
+- **Vídeo bajo demanda**: el stream no arranca al conectar. Se usan tokens (`visor`, `fullscreen`, `api-snapshot`, `api-mjpeg`, `ui-snapshot`). Al haber al menos un token se envía `0x2345`; al quedarse sin tokens se espera 7 s y se envía `0x02FF` (stop). En segundo plano se liberan los tokens del visor. La API `snapshot.jpg`/`stream.mjpg` adquieren su propio token mientras el cliente está conectado. `statusJson` expone `videoActive`/`videoDemand`.
 
-## 4. Puente WiFi multi-cámara
+## 4. Licencia offline de administrador
 
-Implementado en `Engine.provisionCurrentCamera()` + `Port6000` + `CameraStore` + UI:
+`LicenseManager`:
+- usuario `Mario_Ingeniero` y contraseña definida por el propietario (no se incluye en el README público);
+- comparación en tiempo constante;
+- se guarda `SHA-256(sal | usuario | contraseña)` en `mym_license_v1` + flag `active`; no se guarda usuario ni contraseña en claro;
+- pantalla de licencia a pantalla completa antes de construir la UI principal; tras activarla no se vuelve a pedir y funciona sin Internet;
+- botón atrás en licencia cierra la app (no se puede saltar).
 
-1. Guarda SSID/contraseña de casa y bind key opcional.
-2. Cierra la sesión activa, libera la red anterior y conecta al AP de la cámara (`CAM_…`).
-3. Descubre/autentica por PPPP/TNP (o usa el bypass de auth del modo AP).
-4. Envía las credenciales de casa por **TNP `0x1400`**:
-   - variante texto: `ssid\npassword\nbindkey`;
-   - variante con byte inicial `0x01` (formato de algunas apps/firmware);
-   - espera cualquier respuesta de comando (`ANY_RESPONSE`) y considera éxito si llega.
-5. Si TNP no confirma, prueba **TCP 6000 `ap_bind`**: JSON `{"operator":"ap_bind","data":"b=<bindkey>&s=<base64 ssid>&p=<base64 xor(password)>"}` con máscara XOR de 70 bytes; éxito si la respuesta contiene `OK`/`success`.
-6. Guarda la cámara en `CameraStore` (id, nombre, did, UID, IP, puerto, clave P2P, homeSsid, estado, lastSeen, activo).
-7. Si está activado, suelta el AP, conecta el móvil al WiFi de casa, espera y ejecuta `scanLinkedCameras()` (LanSearch UDP 32108 en la WiFi actual), actualizando IP/estado de las cámaras detectadas.
-8. La lista aparece en la UI con botones **Usar** (rellena campos y conecta) y **Quitar**, y en `/api/v1/cameras`.
+## 5. Renombrado interno MyM e icono
 
-Limitación: depende de que el firmware acepte `0x1400` o `ap_bind`; algunas variantes pueden requerir un bind key de la app oficial.
+- Paquete/namespace `com.mym.control`; `MyMApp`; tema `Theme.MyM`; prefs `mym`, `mym_cameras_v1`, `mym_license_v1`; etiqueta de log `MyM`; servicio API `mym-camarafull-api` v2.0.0. El nombre visible (`app_name`) sigue siendo **CamaraFull**.
+- Icono generado desde `Icono.jpg` (recorte 196–828 px): `ic_launcher.png` con esquinas redondeadas transparentes, `ic_launcher_round.png` circular y `ic_launcher_foreground.png` para `mipmap-anydpi-v26` con fondo `#F4F5F6`.
 
-## 5. Autenticación ampliada
+## 6. Correcciones de conexión mantenidas de 1.1.0
 
-Orden de candidatas (sin imprimir la clave completa en el log):
+- `bindProcessToNetwork` + enlace de sockets a la WiFi; reintento de descubrimiento con ruta por proceso.
+- Transporte PPPP sin `socket.connect()`; envío con dirección explícita y filtro de origen.
+- `PunchPkt` con UID, payload completo o eco del paquete de descubrimiento.
+- Negociación TNP v1/v2, reintento de nonce (result 3), reapertura de sesión en result 4.
+- Modo AP/factory: detección de SSID `CAM_…` y `decryptMedia=false`; heurística NAL como respaldo.
+- FTP configurable con credenciales/rutas extra; `ap_preview` TCP 6000.
 
-1. Clave P2P manual.
-2. Claves recuperadas por FTP (`lastP2pPwd` y variantes `p2p*pwd/pass`).
-3. Clave guardada para ese UID en `CameraStore`.
-4. Device key guardada / campo device key.
-5. User key.
-6. Contraseña de etiqueta (por defecto `12345678`).
-7. Contraseña del AP.
-8. `12345678`.
-9. `dev_key` recuperado por FTP.
+## 7. API local y ahorro de datos
 
-FTP: activable, host/puerto/usuario/contraseña personalizables, credenciales comunes, ruta extra, listado de `/etc/jffs2`. Solo lectura.
+Se mantienen los endpoints y se añaden `POST /api/v1/ptz/start`, `POST /api/v1/ptz/stop`, `GET /api/v1/cameras`, `GET /api/v1/diagnostics`, `POST /api/v1/scan`. La API key puede ser generada o personalizada (≥16 ASCII). Los clientes de snapshot/MJPEG activan el vídeo sólo durante su petición; el resto de endpoints no consumen vídeo. `GET /api/v1/status` incluye `videoActive`, `videoDemand`, `tnpVersion`, estado de red.
 
-## 6. API local (13 → 16 endpoints)
+## 8. Pruebas y verificación
 
-Se añaden:
+**21 pruebas en verde:**
 
-- `GET /api/v1/cameras` — lista de cámaras vinculadas (sin claves).
-- `GET /api/v1/diagnostics` — pasos, claves probadas (enmascaradas), TNP, preview TCP 6000, recuperación FTP, estado del puente.
-- `POST /api/v1/scan` — escaneo PPPP en la WiFi actual y actualización de la lista.
+- `ProtocolTest` 9: HMAC, TNP, reensamblado, orden I/P, AES de I-frames, INI/FTP, PPPP/ACK, JSON.
+- `PpppTransportTest` 6: flujo loopback, retransmisión, auth, TNP v1, punch bruto, helpers TCP 6000.
+- `LocalApiServerTest` 1.
+- `ActivitySmokeTest` 1 (API 24, con licencia activada).
+- `EngineIntegrationTest` 3: conexión+vídeo bajo demanda, provisión rechaza WiFi vacío sin tocar cámara, JSON BLE/UUIDs oficiales.
+- `LicenseTest` 1: rechazo de credenciales incorrectas, activación, hash sin texto plano.
 
-El resto se mantiene: `/health`, `/status`, `/camera`, `/snapshot.jpg`, `/stream.mjpg`, `/logs`, `/ptz`, `/light`, `/led`, `/rotation`, `/tracking`, `/resolution`, `/reboot`, `/reconnect`. API key por `X-API-Key` o `Bearer`.
+Verificación de APK: `apksigner verify --min-sdk-version 23` → v1 + v2; `aapt2 dump badging` → package `com.mym.control`, versionCode 200, versionName 2.0.0 / 2.0.0-compat, minSdk 24/23, targetSdk 30, label CamaraFull.
 
-## 7. Pruebas y verificación
+No probado en hardware físico: cámara real, P10 real, aceptación del JSON BLE por el firmware concreto. El diagnóstico y el registro muestran cada paso (validación router, BLE scan, GATT, estado WiFi, retorno y descubrimiento).
 
-**19 pruebas automáticas en verde:**
+## 9. Publicación
 
-- `ProtocolTest` (9)
-- `PpppTransportTest` (6; incluye negociación TNP v1, fallback de punch bruto, helpers Port6000)
-- `LocalApiServerTest` (1)
-- `ActivitySmokeTest` (1; Activity + UI completa en API 24)
-- `EngineIntegrationTest` (2; conexión+vídeo y puente WiFi `0x1400` con cámara simulada en loopback)
-
-Verificación de APK: `apksigner verify --min-sdk-version 23` → v1 + v2 verdaderas en ambos APK; `aapt2 dump badging` → etiqueta CamaraFull, package `com.yilocal.control`, `versionCode 110`, `targetSdk 30`, minSdk 24/23; DEX 037/035; `META-INF` solo contiene `MANIFEST.MF`, `YILOCAL.SF`, `YILOCAL.RSA`.
-
-No verificado en hardware físico: cámara real, P10 real, aceptación de `0x1400`/`ap_bind` por el firmware concreto y FTP real. El diagnóstico en pantalla está pensado para identificar el paso exacto.
-
-## 8. Seguridad y alcance
-
-- Sin nube ni telemetría. FTP solo lectura; no se toca firmware.
-- API key 128 bits, comparación en tiempo constante, no se registra.
-- Keystore de firma fuera del repositorio público.
-- La API es HTTP local; para acceso remoto se requiere VPN/relé.
+- Repositorio: https://github.com/HolaMarioS/Camara00
+- Release: https://github.com/HolaMarioS/Camara00/releases/tag/v2.0.0
+- APK: `CamaraFull-2.0.0.apk` y `CamaraFull-2.0.0-compat-api23.apk`.
+- Se eliminan las releases/APKs anteriores del repositorio (v1.0.0 y v1.1.0), conservando el código y el historial de Git.

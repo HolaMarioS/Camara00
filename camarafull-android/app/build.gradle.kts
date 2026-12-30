@@ -7,15 +7,15 @@ val releaseKeystore = rootProject.file("yilocal-release.jks")
 val compatApi23 = (project.findProperty("compatApi23") as String?)?.toBoolean() ?: false
 
 android {
-    namespace = "com.yilocal.control"
+    namespace = "com.mym.control"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.yilocal.control"
+        applicationId = "com.mym.control"
         minSdk = if (compatApi23) 23 else 24
         targetSdk = 30
-        versionCode = 110
-        versionName = if (compatApi23) "1.1.0-compat" else "1.1.0"
+        versionCode = 200
+        versionName = if (compatApi23) "2.0.0-compat" else "2.0.0"
     }
 
     signingConfigs {
